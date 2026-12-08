@@ -77,6 +77,9 @@
         .badge-warning { background: #fff9c4; color: #f57f17; }
         .recordatorio-card { background: #fff; border-left: 4px solid #ff9800; padding: 10px; margin-bottom: 10px; border-radius: 5px; }
         .nota-card { background: #fff3e0; border-left: 4px solid #f57c00; padding: 10px; margin-bottom: 10px; border-radius: 5px; }
+        .sugerencias { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+        .chip { background: #e8f5e9; color: #1b5e20; border: 1px solid #a5d6a7; border-radius: 16px; padding: 5px 11px; font-size: 0.85rem; cursor: pointer; user-select: none; }
+        .chip:hover { background: #c8e6c9; }
         .permiso-banner { background: #fff3cd; border: 1px solid #ffc107; padding: 10px; border-radius: 8px; margin-bottom: 15px; text-align: center; }
     </style>
 </head>
@@ -108,8 +111,18 @@
                 🔊 Leer respuestas en voz alta
             </label>
         </div>
+        <div class="sugerencias" id="sugerenciasChat">
+            <span class="chip" data-q="¿Qué tengo hoy?">📅 ¿Qué tengo hoy?</span>
+            <span class="chip" data-q="¿Qué tengo mañana?">🌙 Mañana</span>
+            <span class="chip" data-q="¿Cuál es mi próxima clase?">📚 Próxima clase</span>
+            <span class="chip" data-q="Temas vigentes">📖 Temas</span>
+            <span class="chip" data-q="¿A quién le toca el homenaje esta semana?">🇲🇽 Homenaje</span>
+            <span class="chip" data-q="¿Cuándo es el próximo CTE?">🧑‍🏫 Próximo CTE</span>
+            <span class="chip" data-q="Recordatorios pendientes">🔔 Pendientes</span>
+            <span class="chip" data-q="ayuda">❓ Ayuda</span>
+        </div>
         <small style="color:#666; display:block; margin-top:5px;">
-            💡 Di: "Crea una nota sobre..." o "Recuerda que..." o "Agrega recordatorio para..."
+            💡 También puedes decir: "Crea una nota: ..." · "Recuérdame ... el viernes a las 8" · "Agrega evento ... el 18 de diciembre"
         </small>
     </div>
 
@@ -166,7 +179,6 @@
     firebase.initializeApp(firebaseConfig);
     const db = firebase.firestore();
     const auth = firebase.auth();
-    let groqApiKey = '';
     let notificacionesActivadas = false;
     let swRegistration = null;
 
@@ -286,14 +298,12 @@
         if (tab === 'admin' && auth.currentUser) mostrarSeccionAdmin('tutores');
     }
 
+    // Ya no hay API key que cargar: al abrir la app se precargan los datos que
+    // usa el chat (así la primera respuesta sale rápido) y se comprueba la conexión.
     async function cargarConfigInicial() {
         try {
-            const docRef = db.collection('config').doc('admin');
-            const doc = await docRef.get();
-            if (!doc.exists) await docRef.set({ groqApiKey: '' });
-            const data = (await docRef.get()).data();
-            if (data && data.groqApiKey) groqApiKey = data.groqApiKey;
-            document.getElementById('status').innerText = '✅ Listo';
+            const D = await cargarDatosChat(true);
+            document.getElementById('status').innerText = D._ok ? '✅ Listo' : '❌ Error Firebase';
         } catch (e) {
             document.getElementById('status').innerText = '❌ Error Firebase';
         }
@@ -1087,7 +1097,7 @@
         const clases = (horario[horarioDiaActual] || []).slice().sort((a, b) => (a.hora > b.hora ? 1 : -1));
 
         // Trae los temas vigentes hoy para poder mostrarlos junto a cada clase
-        const hoyStr = new Date().toISOString().split('T')[0];
+        const hoyStr = aISO(new Date());
         const temasSnap = await db.collection('temas').get();
         const temasVigentes = [];
         temasSnap.forEach(doc => {
@@ -1306,7 +1316,7 @@
 
     async function cargarListaTemas() {
         const snap = await db.collection('temas').orderBy('fechaInicio', 'desc').get();
-        const hoy = new Date().toISOString().split('T')[0];
+        const hoy = aISO(new Date());
         let filasVigentes = '';
         let filasTodas = '';
         snap.forEach(doc => {
@@ -1930,20 +1940,14 @@
     function cargarAdminConfig(container) {
         container.innerHTML = `
             <h3>⚙️ Configuración</h3>
-            <label><strong>API Key de Groq:</strong></label>
-            <input id="groqKeyInput" value="${groqApiKey}" placeholder="gsk_..."><br>
-            <button onclick="guardarConfig()">💾 Guardar API Key</button>
-            <br><br>
+            <p style="color:#666; font-size:0.9rem;">
+                💬 <strong>Chat:</strong> responde con la información guardada en la app. Ya no usa inteligencia artificial ni necesita API key.
+            </p>
             <p style="color:#666; font-size:0.9rem;">
                 🔔 <strong>Notificaciones:</strong> ${notificacionesActivadas ? '✅ Activadas' : '⚠️ Desactivadas'}
                 ${!notificacionesActivadas ? '<br><button onclick="solicitarPermisoNotificaciones()">Activar notificaciones</button>' : ''}
             </p>
         `;
-    }
-    async function guardarConfig() {
-        groqApiKey = document.getElementById('groqKeyInput').value.trim();
-        await db.collection('config').doc('admin').set({groqApiKey: groqApiKey}, {merge: true});
-        alert('✅ API Key guardada.');
     }
 
     async function eliminarDocumento(coleccion, id) {
@@ -1953,146 +1957,943 @@
         }
     }
 
-    // ==================== CHAT CON IA ====================
-    async function construirContexto() {
-        let texto = "INFORMACIÓN ACTUAL DE LA ESCUELA:\n";
+    // ==================== CHAT SIN IA: MOTOR DE RESPUESTAS LOCAL ====================
+    // El chat ya NO usa Groq ni ningún otro servicio de IA (no necesita API key
+    // ni cambiarla). Responde buscando directamente en la información que ya
+    // está guardada en Firestore: horario, temas, grupos, personal, comisiones,
+    // eventos, reuniones, recordatorios, notas, calendario, homenajes y
+    // periódico mural. Todo corre en el navegador y no cuesta nada.
+    // También puede CREAR notas, recordatorios y eventos con frases como:
+    //   "Crea una nota: la junta de padres se movió al jueves"
+    //   "Recuérdame entregar planeación el viernes a las 8"
+    //   "Agrega evento Festival navideño el 18 de diciembre, encargado Prof. Carlos"
 
-        const grpSnap = await db.collection('grupos').get();
-        texto += "\n## 👥 Grupos y tutores:\n";
-        grpSnap.forEach(d => {
-            const t = d.data().tutores || [];
-            texto += `- ${d.id}: ${t.map(x => `${x.nombre} (${x.rol})`).join(', ')}\n`;
-        });
+    const MESES = ['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'];
+    const MES_REGEX = '(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre|sept|ene|feb|mar|abr|may|jun|jul|ago|sep|oct|nov|dic)';
+    const DIAS_NOMBRE = ['domingo','lunes','martes','miercoles','jueves','viernes','sabado'];
+    const DIAS_LABEL = ['domingo','lunes','martes','miércoles','jueves','viernes','sábado'];
 
-        const comSnap = await db.collection('comisiones').get();
-        texto += "\n## 📋 Comisiones:\n";
-        comSnap.forEach(d => {
-            const c = d.data();
-            texto += `- ${c.nombre}: ${c.cargos ? Object.entries(c.cargos).map(([k, v]) => `${k}: ${v}`).join(', ') : 'Sin cargos'}\n`;
-        });
-
-        const personalSnap = await db.collection('personal').get();
-        texto += "\n## 🧑‍🏫 Personal escolar (maestros, directivos, administrativos):\n";
-        personalSnap.forEach(d => {
-            const p = d.data();
-            texto += `- ${p.nombre} — ${p.tipo}${p.puesto ? ' (' + p.puesto + ')' : ''}${p.grupo ? ', grupo: ' + p.grupo : ''}${p.contacto ? ', contacto: ' + p.contacto : ''}\n`;
-        });
-
-        const evtSnap = await db.collection('eventos').orderBy('fecha').get();
-        texto += "\n## 🎉 Eventos:\n";
-        evtSnap.forEach(d => {
-            const e = d.data();
-            texto += `- ID: ${d.id} | ${e.nombre} | ${e.fecha} | ${e.tipo || ''} | Encargado: ${e.encargado || ''}\n`;
-        });
-
-        const notasSnap = await db.collection('notas').orderBy('creado', 'desc').get();
-        texto += "\n## 📝 NOTAS (información adicional):\n";
-        if (notasSnap.empty) {
-            texto += "- No hay notas.\n";
-        } else {
-            notasSnap.forEach(d => {
-                const n = d.data();
-                texto += `- [${n.titulo || 'Nota'}]: ${n.contenido} (${new Date(n.creado).toLocaleDateString()})\n`;
-            });
-        }
-
-        const recSnap = await db.collection('recordatorios').orderBy('fecha').get();
-        texto += "\n## 🔔 Recordatorios:\n";
-        recSnap.forEach(d => {
-            const r = d.data();
-            texto += `- ID: ${d.id} | ${r.titulo} | ${r.fecha} | Enviado: ${r.enviado ? 'Sí' : 'No'}\n`;
-        });
-
-        const reuSnap = await db.collection('reuniones').orderBy('fecha').get();
-        texto += "\n## 📅 Reuniones:\n";
-        reuSnap.forEach(d => {
-            const r = d.data();
-            texto += `- ${r.tipo}: ${r.fecha} ${r.hora} (${r.lugar})\n`;
-        });
-
-        const cal = await db.collection('calendario').doc('info').get();
-        if (cal.exists) {
-            const c = cal.data();
-            texto += "\n## 🗓️ Calendario escolar oficial SEP:\n";
-            texto += `Inicio de cursos: ${c.inicio || '-'}\nFin de cursos: ${c.fin || '-'}\n`;
-            texto += `Vacaciones de invierno: ${c.vacInviernoInicio || '-'} al ${c.vacInviernoFin || '-'}\n`;
-            texto += `Vacaciones de Semana Santa: ${c.semanaSantaInicio || '-'} al ${c.semanaSantaFin || '-'}\n`;
-            texto += `Viernes de Consejo Técnico Escolar (sin clases):\n${c.diasCTE || '-'}\n`;
-            texto += `Días festivos / suspensión de labores:\n${c.diasFestivos || '-'}\n`;
-            texto += `Promoción escolar: ${c.promocion || '-'}\n`;
-            texto += `Entrega de boletas / registro de calificaciones:\n${c.entregaBoletas || '-'}\n`;
-        }
-
-        const homSnap = await db.collection('homenajes').orderBy('numero').get();
-        texto += "\n## 🇲🇽 Rol de Homenajes a la Bandera:\n";
-        if (homSnap.empty) {
-            texto += "- No hay rol cargado.\n";
-        } else {
-            homSnap.forEach(d => {
-                const h = d.data();
-                const gdoGpo = [h.grado, h.grupo].filter(Boolean).join(' ');
-                texto += `- Semana ${h.numero} (${h.semana}): ${gdoGpo ? gdoGpo + ' — ' : ''}${h.tutor || ''}${h.izamiento ? ' | Izamiento: ' + h.izamiento : ''}${h.arrio ? ' | Arrio: ' + h.arrio : ''}\n`;
-            });
-        }
-
-        const temSnap = await db.collection('temas').orderBy('fechaInicio', 'desc').get();
-        const hoyTemas = new Date().toISOString().split('T')[0];
-        texto += "\n## 📖 Temas de Clase (por grado/grupo):\n";
-        if (temSnap.empty) {
-            texto += "- No hay temas registrados.\n";
-        } else {
-            temSnap.forEach(d => {
-                const t = d.data();
-                const vigente = t.fechaInicio <= hoyTemas && hoyTemas <= t.fechaFin;
-                texto += `- ${t.grado} ${t.grupo}: "${t.tema}" (del ${t.fechaInicio} al ${t.fechaFin})${vigente ? ' [VIGENTE HOY]' : ''}\n`;
-            });
-        }
-
-        const perSnap = await db.collection('periodico_mural').get();
-        texto += "\n## 📰 Periódico Mural:\n";
-        perSnap.forEach(d => {
-            const p = d.data();
-            texto += `- ${p.mes}: ${p.encargado} (${p.tema || ''})\n`;
-        });
-
-        return texto;
+    function mesIndice(txt) {
+        const mapa = { ene:0, feb:1, mar:2, abr:3, may:4, jun:5, jul:6, ago:7, sep:8, set:8, oct:9, nov:10, dic:11 };
+        return mapa[String(txt).slice(0, 3)];
     }
 
-    async function procesarAccionChat(json) {
-        const { tipo, accion, datos } = json;
+    // Minúsculas y sin acentos, CONSERVANDO la longitud del texto (así se puede
+    // recuperar el texto original con mayúsculas y acentos por posición).
+    function norm(texto) {
+        let out = '';
+        for (const c of String(texto || '')) {
+            const r = c.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+            out += (r.length === c.length) ? r : c;
+        }
+        return out;
+    }
+    function tapar(n, inicio, largo) { return n.slice(0, inicio) + ' '.repeat(largo) + n.slice(inicio + largo); }
+    function escRegex(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+    function cap(s) { return s ? s.charAt(0).toUpperCase() + s.slice(1) : s; }
+    function lineas(txt) { return String(txt || '').split('\n').map(s => s.trim()).filter(Boolean); }
+    function soloDigitos(x) { return String(x || '').replace(/\D/g, ''); }
+    function soloLetras(x) { return norm(x).replace(/[^a-z]/g, '').toUpperCase(); }
 
-        if (tipo === 'nota' && accion === 'crear') {
-            await db.collection('notas').add({
-                titulo: datos.titulo || 'Nota del chat',
-                contenido: datos.contenido,
-                creado: new Date().toISOString()
-            });
-            return `✅ Nota guardada: "${datos.titulo || 'Sin título'}". Ya la tengo en mi memoria.`;
+    // ---------- Fechas (siempre en hora LOCAL, no UTC) ----------
+    function pad2(n) { return String(n).padStart(2, '0'); }
+    function aISO(d) { return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; }
+    function deISO(iso) { const [y, m, d] = String(iso).split('-').map(Number); return new Date(y, m - 1, d); }
+    function hoyFecha() { const d = new Date(); d.setHours(0, 0, 0, 0); return d; }
+    function hoyISO() { return aISO(new Date()); }
+    function sumarDiasISO(iso, n) { const d = deISO(iso); d.setDate(d.getDate() + n); return aISO(d); }
+    function diasEntre(isoA, isoB) { return Math.round((deISO(isoB) - deISO(isoA)) / 86400000); }
+    function horaActualHHMM() { const d = new Date(); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`; }
+    function fechaValida(y, m, d) {
+        const f = new Date(y, m, d);
+        return (f.getFullYear() === y && f.getMonth() === m && f.getDate() === d) ? f : null;
+    }
+    function esISO(x) { return /^\d{4}-\d{2}-\d{2}$/.test(String(x || '')); }
+
+    // "martes 15 de diciembre (en 7 días)"
+    function fechaBonita(iso, conRelativo = true) {
+        if (!esISO(iso)) return escapeHTML(iso || '');
+        const d = deISO(iso);
+        let txt = `${DIAS_LABEL[d.getDay()]} ${d.getDate()} de ${MESES[d.getMonth()]}`;
+        if (d.getFullYear() !== new Date().getFullYear()) txt += ` de ${d.getFullYear()}`;
+        if (!conRelativo) return txt;
+        const dif = diasEntre(hoyISO(), iso);
+        if (dif === 0) txt += ' (hoy)';
+        else if (dif === 1) txt += ' (mañana)';
+        else if (dif === -1) txt += ' (ayer)';
+        else if (dif > 1 && dif <= 60) txt += ` (en ${dif} días)`;
+        return txt;
+    }
+    // "hoy", "mañana", "el jueves 10 de diciembre"
+    function diaRelativo(iso) {
+        const dif = diasEntre(hoyISO(), iso);
+        if (dif === 0) return 'hoy';
+        if (dif === 1) return 'mañana';
+        if (dif === -1) return 'ayer';
+        return 'el ' + fechaBonita(iso, false);
+    }
+    // "de hoy", "de mañana", "del jueves 10 de diciembre"
+    function deDia(iso) { const r = diaRelativo(iso); return r.startsWith('el ') ? 'del ' + r.slice(3) : 'de ' + r; }
+
+    // Año en que empezó el ciclo escolar (ej. 2026 para el ciclo 2026-2027)
+    function cicloInicioAnio(D) {
+        const ini = D && D.calendario && D.calendario.inicio;
+        if (esISO(ini)) return deISO(ini).getFullYear();
+        const h = new Date();
+        return h.getMonth() >= 7 ? h.getFullYear() : h.getFullYear() - 1;
+    }
+
+    // Busca una hora en el texto: "a las 8", "8:30", "8 pm", "7 de la noche", "mediodía"
+    function extraerHora(n) {
+        let m = /\b(?:a\s+)?(?:el\s+)?medio\s?dia\b/.exec(n);
+        if (m) return { hora: '12:00', n: tapar(n, m.index, m[0].length) };
+        const re = /(\ba\s+las?\s+)?\b(\d{1,2})(?::(\d{2}))?\s*(a\.?\s?m\b\.?|p\.?\s?m\b\.?|hrs?\b\.?|horas\b|de la manana\b|de la tarde\b|de la noche\b)?(?![\d\/:-])/g;
+        while ((m = re.exec(n)) !== null) {
+            if (!m[1] && !m[3] && !m[4]) continue; // un número suelto no es hora
+            let h = parseInt(m[2], 10);
+            const min = m[3] ? parseInt(m[3], 10) : 0;
+            const suf = m[4] || '';
+            if (/^p|tarde|noche/.test(suf) && h < 12) h += 12;
+            else if ((/^a/.test(suf) || /manana/.test(suf)) && h === 12) h = 0;
+            else if (!suf && h >= 1 && h <= 6) h += 12; // "a las 3" → 15:00 (horario escolar)
+            if (h > 23 || min > 59) continue;
+            return { hora: `${pad2(h)}:${pad2(min)}`, n: tapar(n, m.index, m[0].length) };
+        }
+        return { hora: '', n };
+    }
+
+    // Busca una fecha en el texto. modo 'futuro' (para crear cosas: una fecha
+    // ya pasada se toma del año siguiente) o 'ciclo' (para consultar: se ubica
+    // dentro del ciclo escolar actual).
+    function extraerFecha(n, modo, anioCiclo) {
+        const hoy = hoyFecha();
+        const resolverAnio = (mes, dia) => {
+            if (modo === 'ciclo') return mes >= 7 ? anioCiclo : anioCiclo + 1;
+            const y = hoy.getFullYear();
+            return new Date(y, mes, dia) < hoy ? y + 1 : y;
+        };
+        const listo = (f, m) => ({ fecha: aISO(f), n: tapar(n, m.index, m[0].length) });
+        let m;
+
+        m = /\b(\d{4})-(\d{1,2})-(\d{1,2})\b/.exec(n);
+        if (m) { const f = fechaValida(+m[1], +m[2] - 1, +m[3]); if (f) return listo(f, m); }
+
+        m = new RegExp('\\b(?:(?:el|para el)\\s+)?(?:dia\\s+)?(\\d{1,2})\\s+de\\s+' + MES_REGEX + '\\b(?:\\s+(?:de\\s+|del\\s+)?(\\d{4}))?').exec(n);
+        if (m) {
+            const mes = mesIndice(m[2]), dia = +m[1];
+            const f = fechaValida(m[3] ? +m[3] : resolverAnio(mes, dia), mes, dia);
+            if (f) return listo(f, m);
         }
 
+        m = /\b(?:el\s+)?(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/.exec(n);
+        if (m) {
+            const dia = +m[1], mes = +m[2] - 1;
+            let y = m[3] ? +m[3] : resolverAnio(mes, dia);
+            if (y < 100) y += 2000;
+            const f = fechaValida(y, mes, dia);
+            if (f) return listo(f, m);
+        }
+
+        const relativo = [
+            [/\b(?:para\s+)?pasado\s+manana\b/, 2],
+            [/\b(?:para\s+)?manana\b/, 1],
+            [/\b(?:para\s+)?hoy\b/, 0],
+            [/\bayer\b/, -1]
+        ];
+        for (const [re, dias] of relativo) {
+            m = re.exec(n);
+            if (m) { const f = hoyFecha(); f.setDate(f.getDate() + dias); return listo(f, m); }
+        }
+
+        m = /\b(?:(?:para\s+)?(?:el|este|esta)\s+)?(?:(proximo|siguiente)\s+)?(lunes|martes|miercoles|jueves|viernes|sabado|domingo)(?:\s+(proximo|que viene|siguiente))?\b/.exec(n);
+        if (m) {
+            const objetivo = DIAS_NOMBRE.indexOf(m[2]);
+            let dif = (objetivo - hoy.getDay() + 7) % 7;
+            if (dif === 0 && (m[1] || m[3])) dif = 7;
+            const f = hoyFecha(); f.setDate(f.getDate() + dif);
+            return listo(f, m);
+        }
+
+        m = /\b(?:(?:para\s+)?el\s+(?:dia\s+)?|dia\s+)(\d{1,2})\b(?!\s*(?:de\b|:|\/|°|º))/.exec(n);
+        if (m) {
+            const dia = +m[1];
+            let f = fechaValida(hoy.getFullYear(), hoy.getMonth(), dia);
+            if (f && f < hoy) f = fechaValida(hoy.getFullYear(), hoy.getMonth() + 1, dia) || new Date(hoy.getFullYear(), hoy.getMonth() + 1, dia);
+            if (f) return listo(f, m);
+        }
+        return { fecha: null, n };
+    }
+
+    // Convierte textos como "DEL 31 AL 06 DE SEPTIEMBRE", "Del 23 al 26 de
+    // noviembre 2026", "8 y 9 de julio 2027" o "25 de septiembre 2026" en un
+    // rango de fechas {inicio, fin}. Sirve para el rol de homenajes y para las
+    // líneas del calendario (CTE, festivos).
+    function rangoDeTexto(texto, anioCiclo) {
+        const n = norm(texto);
+        const anioDe = (mes, y) => y ? +y : (mes >= 7 ? anioCiclo : anioCiclo + 1);
+        let m = new RegExp('(\\d{1,2})\\s+(?:al|a|y)\\s+(\\d{1,2})\\s+de\\s+' + MES_REGEX + '(?:\\s+(?:de\\s+|del\\s+)?(\\d{4}))?').exec(n);
+        if (m) {
+            const mesFin = mesIndice(m[3]);
+            const yFin = anioDe(mesFin, m[4]);
+            const dIni = +m[1], dFin = +m[2];
+            const ini = dIni <= dFin ? new Date(yFin, mesFin, dIni) : new Date(yFin, mesFin - 1, dIni);
+            return { inicio: aISO(ini), fin: aISO(new Date(yFin, mesFin, dFin)) };
+        }
+        m = new RegExp('(\\d{1,2})\\s+de\\s+' + MES_REGEX + '(?:\\s+(?:de\\s+|del\\s+)?(\\d{4}))?').exec(n);
+        if (m) {
+            const mes = mesIndice(m[2]);
+            const f = fechaValida(anioDe(mes, m[3]), mes, +m[1]);
+            if (f) return { inicio: aISO(f), fin: aISO(f) };
+        }
+        m = /(\d{4})-(\d{2})-(\d{2})/.exec(n);
+        if (m) return { inicio: m[0], fin: m[0] };
+        return null;
+    }
+
+    // ---------- Palabras clave ----------
+    const PALABRAS_VACIAS = new Set(('que quien quienes cual cuales cuando donde como cuanto cuanta es son era fue sera ser estar esta estan este estos estas ese esa esos esas eso esto aquel ' +
+        'el la los las un una unos unas lo le les del al por para con sin sobre entre hasta desde ' +
+        'me mi mis tu tus te se su sus nos nuestro nuestra yo usted ' +
+        'hay habra tengo tiene tienen tenemos toca tocan tocara voy vamos ' +
+        'dime dame decir muestrame mostrar muestra ver quiero quisiera saber sabes puedes podrias favor porfa porfavor gracias hola ' +
+        'informacion info dato datos todo toda lista listado algun alguna alguno ' +
+        'hoy manana ayer pasado semana proximo siguiente dia fecha hora ' +
+        'lunes martes miercoles jueves viernes sabado domingo ' +
+        'enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre ' +
+        'tambien pero mas menos muy aun tan solo sea queda quedan falta faltan').split(/\s+/));
+
+    const PALABRAS_TEMA = new Set(('clase horario modulo tema grupo tutor tutora auxiliar maestro maestra profe profesor profesora personal ' +
+        'comision cargo evento reunion junta recordatorio pendiente nota calendario ciclo escolar vacacion vacaciones ' +
+        'homenaje bandera izamiento arrio honores periodico mural agenda grado primero segundo tercero ' +
+        'cte consejo tecnico festivo escuela secundaria contacto telefono correo').split(/\s+/));
+
+    function raiz(w) { return w.length > 4 ? w.replace(/(es|s)$/, '') : w; }
+    function variantes(w) { return [w, w.replace(/s$/, ''), w.replace(/es$/, '')]; }
+    function esVacia(w) { return variantes(w).some(v => PALABRAS_VACIAS.has(v)); }
+    function esDeTema(w) { return variantes(w).some(v => PALABRAS_TEMA.has(v)); }
+    function palabrasClave(n) {
+        return [...new Set(n.split(/[^a-z0-9ñ]+/).filter(w => w.length >= 3 && !esVacia(w)))];
+    }
+    function coincide(buscable, w) { return new RegExp('\\b' + escRegex(raiz(w))).test(buscable); }
+
+    // Filtra una lista por palabras clave. Devuelve los que más coinciden,
+    // o null si ninguno coincide.
+    function filtrarPorPalabras(items, textoDe, palabras) {
+        if (!palabras || !palabras.length) return null;
+        let mejor = 0;
+        const res = [];
+        items.forEach(it => {
+            const b = norm(textoDe(it));
+            const s = palabras.filter(w => coincide(b, w)).length;
+            if (s > 0) res.push({ it, s });
+            if (s > mejor) mejor = s;
+        });
+        if (!mejor) return null;
+        return res.filter(r => r.s === mejor).map(r => r.it);
+    }
+
+    // Detecta un grupo mencionado: "3A", "3° A", "tercero B", "grupo 2 C"
+    function detectarGrupo(n) {
+        const s = n.replace(/\b(primer[oa]?|segund[oa]|tercer[oa]?)s?\b/g, w => {
+            const d = w.startsWith('prim') ? '1' : w.startsWith('seg') ? '2' : '3';
+            return d.padEnd(w.length, ' ');
+        });
+        let m = /\b([1-3])\s*(?:°|º|o|ro|er|do|ero)?\s*(?:grado\s+)?(?:(?:grupo|gpo)\.?\s*)?["'“”]?([a-i])["'“”]?(?=$|[\s?.,!;:)])(?!\s+las?\b)(?!\s*\d)/.exec(s);
+        if (m) return { grado: m[1], letra: m[2].toUpperCase(), index: m.index, largo: m[0].length };
+        m = /\b(primer[oa]?s?|segund[oa]s?|tercer[oa]?s?)\b/.exec(n);
+        if (m) {
+            const d = m[1].startsWith('prim') ? '1' : m[1].startsWith('seg') ? '2' : '3';
+            return { grado: d, letra: '', index: m.index, largo: m[0].length };
+        }
+        m = /\b([1-3])\s*(?:°|º|ro|er|do|ero)(?![a-z0-9])/.exec(n) || /\b([1-3])\s*(?:°|º)?\s*grado\b/.exec(n);
+        if (m) return { grado: m[1], letra: '', index: m.index, largo: m[0].length };
+        return null;
+    }
+
+    // ¿El texto menciona esta combinación grado/grupo tal como está en Mi Horario? (ej. "3 DEF", "3° def")
+    function mencionaGradoGrupo(n, grado, grupo) {
+        const g = soloDigitos(grado), l = soloLetras(grupo).toLowerCase();
+        if (!g || !l) return false;
+        return new RegExp('\\b' + g + '\\s*(?:°|º|o|ro|er|do|ero)?\\s*' + l + '\\b').test(n);
+    }
+
+    function coincideGrupo(grado, grupo, ctx) {
+        if (ctx.grupo) {
+            if (soloDigitos(grado) !== ctx.grupo.grado) return false;
+            return !ctx.grupo.letra || soloLetras(grupo).includes(ctx.grupo.letra);
+        }
+        return mencionaGradoGrupo(ctx.n0, grado, grupo);
+    }
+    function hayFiltroGrupo(ctx, lista, gradoDe, grupoDe) {
+        return !!ctx.grupo || lista.some(x => mencionaGradoGrupo(ctx.n0, gradoDe(x), grupoDe(x)));
+    }
+
+    // ---------- Carga de datos (con caché de 1 minuto) ----------
+    let datosChat = null;
+    let datosChatHora = 0;
+    async function cargarDatosChat(forzar = false) {
+        if (!forzar && datosChat && Date.now() - datosChatHora < 60000) return datosChat;
+        const leer = async (col) => {
+            try {
+                const s = await db.collection(col).get();
+                return s.docs.map(d => ({ id: d.id, ...d.data() }));
+            } catch (e) { console.warn('No se pudo leer ' + col + ':', e.message); return null; }
+        };
+        const leerDoc = async (col, id) => {
+            try {
+                const d = await db.collection(col).doc(id).get();
+                return d.exists ? d.data() : {};
+            } catch (e) { console.warn('No se pudo leer ' + col + '/' + id + ':', e.message); return null; }
+        };
+        const r = await Promise.all([
+            leer('grupos'), leer('personal'), leer('comisiones'), leer('eventos'), leer('notas'),
+            leer('recordatorios'), leer('reuniones'), leerDoc('calendario', 'info'), leer('homenajes'),
+            leer('temas'), leer('periodico_mural'), leerDoc('horario', 'maestro')
+        ]);
+        const [grupos, personal, comisiones, eventos, notas, recordatorios, reuniones, calendario, homenajes, temas, periodico, horario] = r;
+        const porFecha = (a, b) => String(a.fecha || '').localeCompare(String(b.fecha || ''));
+        datosChat = {
+            _ok: r.some(x => x !== null),
+            grupos: (grupos || []).sort((a, b) => a.id.localeCompare(b.id, 'es', { numeric: true })),
+            personal: personal || [],
+            comisiones: comisiones || [],
+            eventos: (eventos || []).sort(porFecha),
+            notas: (notas || []).sort((a, b) => String(b.creado || '').localeCompare(String(a.creado || ''))),
+            recordatorios: (recordatorios || []).sort((a, b) => porFecha(a, b) || String(a.hora || '').localeCompare(String(b.hora || ''))),
+            reuniones: (reuniones || []).sort(porFecha),
+            calendario: calendario || {},
+            homenajes: (homenajes || []).sort((a, b) => (a.numero || 0) - (b.numero || 0)),
+            temas: temas || [],
+            periodico: periodico || [],
+            horario: horario || {}
+        };
+        datosChatHora = Date.now();
+        return datosChat;
+    }
+
+    // ---------- Ayudantes de contenido ----------
+    function temaVigente(D, grado, grupo, iso) {
+        const g = soloDigitos(grado), letras = soloLetras(grupo);
+        const vig = D.temas.filter(t => t.fechaInicio <= iso && iso <= t.fechaFin && soloDigitos(t.grado) === g);
+        return vig.find(t => soloLetras(t.grupo) === letras)
+            || vig.find(t => [...letras].some(l => soloLetras(t.grupo).includes(l)))
+            || null;
+    }
+
+    function clasesDelDia(D, iso) {
+        const dia = DIAS_NOMBRE[deISO(iso).getDay()];
+        return (D.horario[dia] || []).filter(c => c.activo !== false).slice().sort((a, b) => String(a.hora).localeCompare(String(b.hora)));
+    }
+
+    function lineaClase(D, c, iso) {
+        const t = temaVigente(D, c.grado, c.grupo, iso);
+        return `• <b>${escapeHTML(c.grado)} ${escapeHTML(c.grupo)}</b> — ${escapeHTML(c.hora)} a ${escapeHTML(c.horaFin || '')}` +
+            ` (${c.modulos || 1} módulo${(c.modulos || 1) > 1 ? 's' : ''})` +
+            (t ? `<br>&nbsp;&nbsp;📖 Tema: ${escapeHTML(t.tema)}` : '');
+    }
+
+    function estadoDia(D, iso) {
+        const c = D.calendario || {};
+        const d = deISO(iso);
+        if (d.getDay() === 0 || d.getDay() === 6) return { clases: false, motivo: 'es fin de semana' };
+        if (esISO(c.inicio) && iso < c.inicio) return { clases: false, motivo: `todavía no inicia el ciclo escolar (inicia el ${fechaBonita(c.inicio, false)})` };
+        if (esISO(c.fin) && iso > c.fin) return { clases: false, motivo: 'ya terminó el ciclo escolar' };
+        if (c.vacInviernoInicio && c.vacInviernoFin && iso >= c.vacInviernoInicio && iso <= c.vacInviernoFin) return { clases: false, motivo: 'son vacaciones de invierno' };
+        if (c.semanaSantaInicio && c.semanaSantaFin && iso >= c.semanaSantaInicio && iso <= c.semanaSantaFin) return { clases: false, motivo: 'son vacaciones de Semana Santa' };
+        const anio = cicloInicioAnio(D);
+        for (const l of lineas(c.diasCTE)) {
+            const r = rangoDeTexto(l, anio);
+            if (r && iso >= r.inicio && iso <= r.fin) return { clases: false, motivo: 'es <b>Consejo Técnico Escolar</b> (sin clases con alumnos)' };
+        }
+        for (const l of lineas(c.diasFestivos)) {
+            const r = rangoDeTexto(l, anio);
+            if (r && iso >= r.inicio && iso <= r.fin) return { clases: false, motivo: `es día de suspensión: <b>${escapeHTML(l)}</b>` };
+        }
+        return { clases: true, motivo: '' };
+    }
+
+    function homenajeDeFecha(D, iso) {
+        const anio = cicloInicioAnio(D);
+        return D.homenajes.find(h => { const r = rangoDeTexto(h.semana, anio); return r && r.inicio <= iso && iso <= r.fin; }) || null;
+    }
+    function siguienteHomenaje(D, iso) {
+        const anio = cicloInicioAnio(D);
+        return D.homenajes
+            .map(h => ({ h, r: rangoDeTexto(h.semana, anio) }))
+            .filter(x => x.r && x.r.inicio > iso)
+            .sort((a, b) => a.r.inicio.localeCompare(b.r.inicio))
+            .map(x => x.h)[0] || null;
+    }
+    function lineaHomenaje(h) {
+        const gg = [h.grado ? h.grado + '°' : '', h.grupo].filter(Boolean).join(' ');
+        return `• <b>Semana ${escapeHTML(String(h.numero ?? ''))}</b> (${escapeHTML(h.semana || '')}): ${gg ? '<b>' + escapeHTML(gg) + '</b> — ' : ''}${escapeHTML(h.tutor || '')}` +
+            (h.izamiento ? `<br>&nbsp;&nbsp;🚩 Izamiento: ${escapeHTML(h.izamiento)}` : '') +
+            (h.arrio ? `<br>&nbsp;&nbsp;🏳️ Arrio: ${escapeHTML(h.arrio)}` : '');
+    }
+
+    const lineaEvento = e => `• <b>${escapeHTML(e.nombre)}</b> — ${fechaBonita(e.fecha)}${e.tipo ? ' · ' + escapeHTML(e.tipo) : ''}${e.encargado ? ' · 👤 ' + escapeHTML(e.encargado) : ''}`;
+    const lineaReunion = r => `• <b>${escapeHTML(r.tipo)}</b> — ${fechaBonita(r.fecha)}${r.hora ? ' ⏰ ' + escapeHTML(r.hora) : ''}${r.lugar ? ' 📍 ' + escapeHTML(r.lugar) : ''}`;
+    const lineaRecordatorio = r => `• <b>${escapeHTML(r.titulo)}</b> — ${fechaBonita(r.fecha)}${r.hora ? ' ⏰ ' + escapeHTML(r.hora) : ''}` +
+        `${r.activo === false ? ' 🚫 deshabilitado' : (r.enviado ? ' ✅ enviado' : ' ⏳ pendiente')}` +
+        (r.descripcion ? `<br>&nbsp;&nbsp;${escapeHTML(r.descripcion)}` : '');
+    const lineaNota = n => `• <b>${escapeHTML(n.titulo || 'Nota')}</b>: ${escapeHTML(n.contenido || '')}`;
+    const lineaPersona = p => `• <b>${escapeHTML(p.nombre)}</b> — ${escapeHTML(p.tipo || '')}${p.puesto ? ' (' + escapeHTML(p.puesto) + ')' : ''}${p.grupo ? ' · 👥 ' + escapeHTML(p.grupo) : ''}${p.contacto ? ' · 📞 ' + escapeHTML(p.contacto) : ''}`;
+    const textoTutores = g => (g.tutores || []).map(t => `${escapeHTML(t.nombre)} (${escapeHTML(t.rol || 'Tutor')})`).join(', ') || 'sin tutores registrados';
+    const MAX_LISTA = 12;
+    function recortar(lista, fn) {
+        const extra = lista.length > MAX_LISTA ? `<br><i>…y ${lista.length - MAX_LISTA} más.</i>` : '';
+        return lista.slice(0, MAX_LISTA).map(fn).join('<br>') + extra;
+    }
+
+    // ---------- Respuestas por tema ----------
+    function respAgenda(D, ctx) {
+        const iso = ctx.fecha || hoyISO();
+        const partes = [`📅 <b>${cap(diaRelativo(iso))}</b>`];
+        const est = estadoDia(D, iso);
+        const clases = clasesDelDia(D, iso);
+        if (!est.clases) partes.push(`🚫 No hay clases: ${est.motivo}.`);
+        if (clases.length && est.clases) partes.push('📚 <b>Clases:</b><br>' + clases.map(c => lineaClase(D, c, iso)).join('<br>'));
+        else if (est.clases) partes.push('📚 No tienes clases registradas en tu horario ese día.');
+        const recs = D.recordatorios.filter(r => r.fecha === iso && r.activo !== false);
+        if (recs.length) partes.push('🔔 <b>Recordatorios:</b><br>' + recs.map(lineaRecordatorio).join('<br>'));
+        const evs = D.eventos.filter(e => e.fecha === iso);
+        if (evs.length) partes.push('🎉 <b>Eventos:</b><br>' + evs.map(lineaEvento).join('<br>'));
+        const reus = D.reuniones.filter(r => r.fecha === iso);
+        if (reus.length) partes.push('📅 <b>Reuniones:</b><br>' + reus.map(lineaReunion).join('<br>'));
+        const hom = homenajeDeFecha(D, iso);
+        if (hom) partes.push('🇲🇽 <b>Homenaje de esa semana:</b><br>' + lineaHomenaje(hom));
+        if (!recs.length && !evs.length && !reus.length && !clases.length && est.clases) partes.push('No tienes nada más registrado para ese día. 🙂');
+        return partes.join('<br><br>');
+    }
+
+    function respClases(D, ctx) {
+        const todas = DIAS_NOMBRE.flatMap(dia => (D.horario[dia] || []).map(c => ({ ...c, dia })));
+        if (!todas.length) return '📚 Todavía no hay horario registrado. Cárgalo en <b>Administración › 🗓️ Mi Horario</b>.';
+
+        // ¿Pregunta por un grupo concreto sin fecha? → en qué días le das clase
+        if (!ctx.fecha && hayFiltroGrupo(ctx, todas, c => c.grado, c => c.grupo)) {
+            const del = todas.filter(c => c.activo !== false && coincideGrupo(c.grado, c.grupo, ctx));
+            if (!del.length) return '📚 No encontré ese grupo en tu horario.';
+            return '📚 <b>Le das clase a ese grupo:</b><br>' + del.map(c =>
+                `• ${cap(DIAS_LABEL[DIAS_NOMBRE.indexOf(c.dia)])}: <b>${escapeHTML(c.grado)} ${escapeHTML(c.grupo)}</b> de ${escapeHTML(c.hora)} a ${escapeHTML(c.horaFin || '')}`).join('<br>');
+        }
+
+        // Próxima clase
+        if (!ctx.fecha && /\b(siguiente|proxima|que sigue|ahorita|ahora|en un rato|sigue)\b/.test(ctx.n0)) {
+            const ahora = horaActualHHMM();
+            for (let i = 0; i < 14; i++) {
+                const iso = sumarDiasISO(hoyISO(), i);
+                if (!estadoDia(D, iso).clases) continue;
+                const cl = clasesDelDia(D, iso).filter(c => i > 0 || String(c.hora) > ahora);
+                if (cl.length) return `📚 Tu próxima clase es <b>${diaRelativo(iso)}</b>:<br>` + lineaClase(D, cl[0], iso);
+            }
+            return '📚 No encontré clases próximas en tu horario.';
+        }
+
+        const iso = ctx.fecha || hoyISO();
+        const est = estadoDia(D, iso);
+        const cl = clasesDelDia(D, iso);
+        let txt = `📚 <b>Clases ${deDia(iso)}:</b><br>`;
+        if (!cl.length) txt += 'No tienes clases registradas ese día.';
+        else txt += cl.map(c => lineaClase(D, c, iso)).join('<br>');
+        if (!est.clases && cl.length) txt += `<br><br>⚠️ Ojo: ese día no hay clases porque ${est.motivo}.`;
+        return txt;
+    }
+
+    function respHayClases(D, ctx) {
+        const iso = ctx.fecha || hoyISO();
+        const est = estadoDia(D, iso);
+        if (!est.clases) return `🚫 No, ${diaRelativo(iso)} no hay clases: ${est.motivo}.`;
+        const cl = clasesDelDia(D, iso);
+        return `✅ Sí, ${diaRelativo(iso)} hay clases.` + (cl.length ? '<br><br>📚 <b>Tus clases:</b><br>' + cl.map(c => lineaClase(D, c, iso)).join('<br>') : '');
+    }
+
+    function respTemas(D, ctx) {
+        if (!D.temas.length) return '📖 No hay temas registrados. Regístralos en <b>Administración › 📖 Temas de Clase</b>.';
+        const iso = ctx.fecha || hoyISO();
+        let lista = D.temas.filter(t => t.fechaInicio <= iso && iso <= t.fechaFin);
+        let titulo = `📖 <b>Temas vigentes ${diaRelativo(iso)}:</b>`;
+        if (hayFiltroGrupo(ctx, D.temas, t => t.grado, t => t.grupo)) {
+            const delGrupo = D.temas.filter(t => coincideGrupo(t.grado, t.grupo, ctx));
+            lista = delGrupo.filter(t => t.fechaInicio <= iso && iso <= t.fechaFin);
+            if (!lista.length) {
+                const ult = delGrupo.sort((a, b) => String(b.fechaInicio).localeCompare(String(a.fechaInicio)))[0];
+                return ult ? `📖 Ese grupo no tiene tema vigente ${diaRelativo(iso)}. El último registrado fue <b>${escapeHTML(ult.tema)}</b> (del ${fechaBonita(ult.fechaInicio, false)} al ${fechaBonita(ult.fechaFin, false)}).`
+                    : '📖 No hay temas registrados para ese grupo.';
+            }
+        }
+        const filtro = filtrarPorPalabras(D.temas, t => t.tema, ctx.palabrasFiltro);
+        if (filtro && !ctx.grupo) { lista = filtro; titulo = '📖 <b>Temas que coinciden:</b>'; }
+        if (!lista.length) return `📖 No hay temas vigentes ${diaRelativo(iso)}.`;
+        if (hayFiltroGrupo(ctx, D.temas, t => t.grado, t => t.grupo)) titulo = `📖 <b>Tema vigente ${diaRelativo(iso)}:</b>`;
+        return titulo + '<br>' + lista.sort((a, b) => (a.grado + a.grupo).localeCompare(b.grado + b.grupo)).map(t =>
+            `• <b>${escapeHTML(t.grado)} ${escapeHTML(t.grupo)}</b>: ${escapeHTML(t.tema)} <i>(del ${fechaBonita(t.fechaInicio, false)} al ${fechaBonita(t.fechaFin, false)})</i>`).join('<br>');
+    }
+
+    function respTutores(D, ctx) {
+        if (!D.grupos.length) return '👥 No hay grupos registrados todavía.';
+        let lista = null;
+        if (ctx.grupo) {
+            lista = D.grupos.filter(g => {
+                const id = norm(g.id).replace(/[^a-z0-9]/g, '');
+                return ctx.grupo.letra ? id === ctx.grupo.grado + ctx.grupo.letra.toLowerCase() : id.startsWith(ctx.grupo.grado);
+            });
+            if (!lista.length) return '👥 No encontré ese grupo en <b>Grupos y Tutores</b>.';
+        }
+        if (!lista) {
+            const porNombre = filtrarPorPalabras(D.grupos, g => (g.tutores || []).map(t => t.nombre + ' ' + t.rol).join(' '), ctx.palabrasFiltro);
+            if (porNombre) return '👥 <b>Aparece como tutor/auxiliar en:</b><br>' + porNombre.map(g => `• <b>${escapeHTML(g.id)}</b>: ${textoTutores(g)}`).join('<br>');
+        }
+        lista = lista || D.grupos;
+        return '👥 <b>Grupos y tutores:</b><br>' + recortar(lista, g => `• <b>${escapeHTML(g.id)}</b>: ${textoTutores(g)}`);
+    }
+
+    function respPersonal(D, ctx) {
+        if (!D.personal.length) return '🧑‍🏫 No hay personal registrado todavía.';
+        const filtro = filtrarPorPalabras(D.personal, p => [p.nombre, p.tipo, p.puesto, p.grupo].join(' '), ctx.palabrasFiltro);
+        if (filtro) return '🧑‍🏫 <b>Personal:</b><br>' + recortar(filtro, lineaPersona);
+        const orden = ['Director', 'Subdirector', 'Maestro', 'Administrativo', 'Otro'];
+        const lista = D.personal.slice().sort((a, b) => (orden.indexOf(a.tipo) - orden.indexOf(b.tipo)) || String(a.nombre).localeCompare(String(b.nombre)));
+        const aviso = ctx.palabrasFiltro.length ? `No encontré a nadie que coincida con «${escapeHTML(ctx.palabrasFiltro.join(' '))}». ` : '';
+        return `🧑‍🏫 ${aviso}<b>Personal registrado:</b><br>` + recortar(lista, lineaPersona);
+    }
+
+    function respComisiones(D, ctx) {
+        if (!D.comisiones.length) return '📋 No hay comisiones registradas.';
+        const CARGOS = ['presidente', 'presidenta', 'vocal', 'tesorero', 'tesorera', 'auxiliar', 'asesor', 'asesora', 'secretario', 'secretaria', 'coordinador', 'coordinadora'];
+        const cargoPedido = CARGOS.find(c => new RegExp('\\b' + c).test(ctx.n0));
+        const palabras = ctx.palabrasFiltro.filter(w => !CARGOS.includes(w));
+        let lista = filtrarPorPalabras(D.comisiones, c => c.nombre || c.id, palabras);
+        // ¿Buscan a una persona? ("en qué comisión está Carlos")
+        if (!lista && palabras.length) {
+            const porPersona = filtrarPorPalabras(D.comisiones, c => Object.values(c.cargos || {}).join(' '), palabras);
+            if (porPersona) {
+                return '📋 <b>Comisiones donde aparece:</b><br>' + porPersona.map(c => {
+                    const cargos = Object.entries(c.cargos || {}).filter(([, v]) => palabras.some(w => coincide(norm(v), w)));
+                    return `• <b>${escapeHTML(c.nombre || c.id)}</b>: ` + cargos.map(([k, v]) => `${escapeHTML(k)}: ${escapeHTML(v)}`).join(', ');
+                }).join('<br>');
+            }
+        }
+        lista = lista || D.comisiones;
+        return '📋 <b>Comisiones:</b><br>' + recortar(lista, c => {
+            let cargos = Object.entries(c.cargos || {});
+            if (cargoPedido) cargos = cargos.filter(([k]) => norm(k).startsWith(cargoPedido.slice(0, 6)));
+            return `• <b>${escapeHTML(c.nombre || c.id)}</b>: ` + (cargos.length ? cargos.map(([k, v]) => `${escapeHTML(k)}: ${escapeHTML(v)}`).join(', ') : '<i>sin ese cargo registrado</i>');
+        });
+    }
+
+    function respFechados(D, lista, ctx, cfg) {
+        if (!lista.length) return `${cfg.icono} No hay ${cfg.plural} registrados.`;
+        const hoy = hoyISO();
+        if (ctx.fecha) {
+            const delDia = lista.filter(x => x.fecha === ctx.fecha);
+            return delDia.length ? `${cfg.icono} <b>${cap(cfg.plural)} ${deDia(ctx.fecha)}:</b><br>` + delDia.map(cfg.linea).join('<br>')
+                : `${cfg.icono} No hay ${cfg.plural} registrados para ${diaRelativo(ctx.fecha)}.`;
+        }
+        const mes = MESES.findIndex(m => new RegExp('\\b' + m + '\\b').test(ctx.n0));
+        if (mes >= 0) {
+            const delMes = lista.filter(x => esISO(x.fecha) && deISO(x.fecha).getMonth() === mes);
+            return delMes.length ? `${cfg.icono} <b>${cap(cfg.plural)} de ${MESES[mes]}:</b><br>` + recortar(delMes, cfg.linea)
+                : `${cfg.icono} No hay ${cfg.plural} registrados en ${MESES[mes]}.`;
+        }
+        const filtro = filtrarPorPalabras(lista, cfg.texto, ctx.palabrasFiltro);
+        if (filtro) return `${cfg.icono} <b>${cap(cfg.plural)} que coinciden:</b><br>` + recortar(filtro, cfg.linea);
+        if (/\b(todos|todas|lista|historial|anteriores|pasad)/.test(ctx.n0)) return `${cfg.icono} <b>Todos los ${cfg.plural}:</b><br>` + recortar(lista, cfg.linea);
+        // No coincide nada en esta sección: busca en toda la información (ej. "junta de padres" puede estar en Notas)
+        if (ctx.palabrasFiltro.length) {
+            const general = busquedaGeneral(D, ctx.palabrasFiltro);
+            if (general) return general;
+        }
+        let proximos = lista.filter(x => String(x.fecha) >= hoy);
+        if (cfg.soloPendientes) proximos = proximos.filter(cfg.soloPendientes);
+        const aviso = ctx.palabrasFiltro.length ? `No encontré ${cfg.plural} que coincidan con «${escapeHTML(ctx.palabrasFiltro.join(' '))}». ` : '';
+        if (!proximos.length) return `${cfg.icono} ${aviso}No hay ${cfg.plural} ${cfg.femenino ? 'próximas' : 'próximos'}${cfg.soloPendientes ? ' pendientes' : ''}.`;
+        return `${cfg.icono} ${aviso}<b>${cfg.femenino ? 'Próximas' : 'Próximos'} ${cfg.plural}${cfg.soloPendientes ? ' pendientes' : ''}:</b><br>` + recortar(proximos, cfg.linea);
+    }
+
+    function respHomenajes(D, ctx) {
+        if (!D.homenajes.length) return '🇲🇽 No hay rol de homenajes cargado.';
+        if (ctx.grupo && ctx.grupo.letra) {
+            const filas = D.homenajes.filter(h => soloDigitos(h.grado) === ctx.grupo.grado && soloLetras(h.grupo) === ctx.grupo.letra);
+            return filas.length ? `🇲🇽 <b>Homenajes de ${ctx.grupo.grado}° ${ctx.grupo.letra}:</b><br>` + filas.map(lineaHomenaje).join('<br>')
+                : `🇲🇽 ${ctx.grupo.grado}° ${ctx.grupo.letra} no aparece en el rol de homenajes.`;
+        }
+        const porNombre = filtrarPorPalabras(D.homenajes, h => h.tutor, ctx.palabrasFiltro);
+        if (porNombre) return '🇲🇽 <b>Semanas donde aparece:</b><br>' + porNombre.map(lineaHomenaje).join('<br>');
+        if (!ctx.fecha && /\b(izamiento|izar|iza|arrio|arriar|arria)\b/.test(ctx.n0)) {
+            const con = D.homenajes.filter(h => h.izamiento || h.arrio);
+            if (con.length) return '🇲🇽 <b>Semanas con izamiento o arrio de bandera:</b><br>' + con.map(lineaHomenaje).join('<br>');
+        }
+        if (/\b(todo|todos|completo|rol)\b/.test(ctx.n0) && !ctx.fecha) return '🇲🇽 <b>Rol de homenajes:</b><br>' + D.homenajes.map(lineaHomenaje).join('<br>');
+        let iso = ctx.fecha || hoyISO();
+        let cuando = 'esta semana';
+        if (!ctx.fecha && /\b(proxima|siguiente|que viene)\b/.test(ctx.n0)) { iso = sumarDiasISO(iso, 7); cuando = 'la próxima semana'; }
+        else if (ctx.fecha) cuando = 'la semana de ' + diaRelativo(ctx.fecha);
+        const h = homenajeDeFecha(D, iso);
+        if (h) return `🇲🇽 <b>Homenaje de ${cuando}:</b><br>` + lineaHomenaje(h);
+        const sig = siguienteHomenaje(D, iso);
+        return `🇲🇽 No hay homenaje registrado para ${cuando}.` + (sig ? '<br><br><b>El siguiente es:</b><br>' + lineaHomenaje(sig) : '');
+    }
+
+    function respCalendario(D, ctx) {
+        const c = D.calendario || {};
+        if (!Object.keys(c).length) return '🗓️ El calendario escolar no está capturado. Llénalo en <b>Administración › 🗓️ Calendario</b>.';
+        const n = ctx.n0, hoy = hoyISO(), anio = cicloInicioAnio(D);
+        const partes = [];
+        const faltan = iso => {
+            if (!esISO(iso)) return '';
+            const d = diasEntre(hoy, iso);
+            return d > 1 ? ` — faltan <b>${d} días</b>` : d === 1 ? ' — <b>es mañana</b>' : d === 0 ? ' — <b>es hoy</b>' : '';
+        };
+        const rango = (a, b) => `del ${fechaBonita(a, false)} al ${fechaBonita(b, false)}`;
+        const proximaDeLista = (txt) => lineas(txt).map(l => ({ l, r: rangoDeTexto(l, anio) })).find(x => x.r && x.r.fin >= hoy);
+
+        const quiereVac = /vacacion|descanso largo/.test(n);
+        const quiereInv = /invierno|navidad|decembrin|fin de ano/.test(n);
+        const quiereSS = /semana santa|pascua|primavera/.test(n);
+        if (quiereVac || quiereInv || quiereSS) {
+            const soloUna = quiereInv !== quiereSS;
+            if (!soloUna || quiereInv) partes.push(`❄️ <b>Vacaciones de invierno:</b> ${rango(c.vacInviernoInicio, c.vacInviernoFin)}${faltan(c.vacInviernoInicio)}`);
+            if (!soloUna || quiereSS) partes.push(`🌷 <b>Vacaciones de Semana Santa:</b> ${rango(c.semanaSantaInicio, c.semanaSantaFin)}${faltan(c.semanaSantaInicio)}`);
+        }
+        if (/\b(inicio|inicia|empieza|empiezan|comienza|comienzan|arranca|regreso|regresamos)\b/.test(n) && !quiereVac) partes.push(`📅 <b>Inicio de cursos:</b> ${fechaBonita(c.inicio)}`);
+        if (/\b(fin|termina|terminan|acaba|acaban|ultimo dia|cierre)\b/.test(n) && !quiereVac) partes.push(`🏁 <b>Fin de cursos:</b> ${fechaBonita(c.fin)}${faltan(c.fin)}`);
+        if (/\bcte\b|consejo/.test(n)) {
+            const p = proximaDeLista(c.diasCTE);
+            partes.push(`🧑‍🏫 <b>Próximo Consejo Técnico:</b> ${p ? fechaBonita(p.r.inicio) : 'ya no hay más en este ciclo'}<br><b>Todos los CTE:</b><br>` + lineas(c.diasCTE).map(l => '• ' + escapeHTML(l)).join('<br>'));
+        }
+        if (/festivo|feriado|puente|suspension|asueto/.test(n)) {
+            const p = proximaDeLista(c.diasFestivos);
+            partes.push(`🎉 <b>Próximo día festivo:</b> ${p ? escapeHTML(p.l) + faltan(p.r.inicio) : 'ya no hay más en este ciclo'}<br><b>Todos:</b><br>` + lineas(c.diasFestivos).map(l => '• ' + escapeHTML(l)).join('<br>'));
+        }
+        if (/boleta|calificacion|evaluacion|periodo|trimestre/.test(n)) partes.push('📄 <b>Entrega de boletas / registro de calificaciones:</b><br>' + lineas(c.entregaBoletas).map(l => '• ' + escapeHTML(l)).join('<br>'));
+        if (/promocion|graduacion|clausura/.test(n)) partes.push(`🎓 <b>Promoción escolar:</b> ${c.promocion ? fechaBonita(c.promocion) : 'sin fecha registrada'}`);
+
+        if (!partes.length) {
+            partes.push('🗓️ <b>Calendario escolar:</b>');
+            partes.push(`📅 Inicio: ${fechaBonita(c.inicio, false)} · 🏁 Fin: ${fechaBonita(c.fin, false)}${faltan(c.fin)}`);
+            partes.push(`❄️ Invierno: ${rango(c.vacInviernoInicio, c.vacInviernoFin)}<br>🌷 Semana Santa: ${rango(c.semanaSantaInicio, c.semanaSantaFin)}`);
+            const cte = proximaDeLista(c.diasCTE), fes = proximaDeLista(c.diasFestivos);
+            if (cte) partes.push(`🧑‍🏫 Próximo CTE: ${fechaBonita(cte.r.inicio)}`);
+            if (fes) partes.push(`🎉 Próximo festivo: ${escapeHTML(fes.l)}`);
+        }
+        return partes.join('<br><br>');
+    }
+
+    function respPeriodico(D, ctx) {
+        if (!D.periodico.length) return '📰 No hay rol de periódico mural registrado.';
+        const mesMencionado = MESES.find(m => ctx.n0.includes(m));
+        let lista = mesMencionado ? D.periodico.filter(p => norm(p.mes).includes(mesMencionado)) : null;
+        if (!lista || !lista.length) lista = filtrarPorPalabras(D.periodico, p => [p.mes, p.encargado, p.tema].join(' '), ctx.palabrasFiltro);
+        if (!lista && !mesMencionado && /\b(este mes|mes actual|ahorita|ahora)\b/.test(ctx.n0)) {
+            const mesHoy = MESES[new Date().getMonth()];
+            lista = D.periodico.filter(p => norm(p.mes).includes(mesHoy));
+        }
+        lista = (lista && lista.length) ? lista : D.periodico;
+        return '📰 <b>Periódico mural:</b><br>' + lista.map(p => `• <b>${escapeHTML(p.mes)}</b>: ${escapeHTML(p.encargado)}${p.tema ? ' — ' + escapeHTML(p.tema) : ''}`).join('<br>');
+    }
+
+    function respNotas(D, ctx) {
+        if (!D.notas.length) return '📝 No hay notas guardadas.';
+        const filtro = filtrarPorPalabras(D.notas, n => (n.titulo || '') + ' ' + (n.contenido || ''), ctx.palabrasFiltro);
+        if (filtro) return '📝 <b>Notas que coinciden:</b><br>' + recortar(filtro, lineaNota);
+        return '📝 <b>Últimas notas:</b><br>' + D.notas.slice(0, 6).map(lineaNota).join('<br>');
+    }
+
+    // Búsqueda general en TODA la información (cuando no se reconoce el tema)
+    function busquedaGeneral(D, palabras) {
+        if (!palabras.length) return null;
+        const fichas = [];
+        const add = (seccion, html, texto) => fichas.push({ seccion, html, b: norm(texto) });
+        D.personal.forEach(p => add('🧑‍🏫 Personal', lineaPersona(p), [p.nombre, p.tipo, p.puesto, p.grupo, p.contacto].join(' ')));
+        D.grupos.forEach(g => add('👥 Grupos y tutores', `• <b>${escapeHTML(g.id)}</b>: ${textoTutores(g)}`, g.id + ' ' + (g.tutores || []).map(t => t.nombre + ' ' + t.rol).join(' ')));
+        D.comisiones.forEach(c => add('📋 Comisiones', `• <b>${escapeHTML(c.nombre || c.id)}</b>: ` + Object.entries(c.cargos || {}).map(([k, v]) => `${escapeHTML(k)}: ${escapeHTML(v)}`).join(', '),
+            (c.nombre || '') + ' ' + Object.entries(c.cargos || {}).map(([k, v]) => k + ' ' + v).join(' ')));
+        D.eventos.forEach(e => add('🎉 Eventos', lineaEvento(e), [e.nombre, e.tipo, e.encargado].join(' ')));
+        D.notas.forEach(n => add('📝 Notas', lineaNota(n), (n.titulo || '') + ' ' + (n.contenido || '')));
+        D.recordatorios.forEach(r => add('🔔 Recordatorios', lineaRecordatorio(r), [r.titulo, r.descripcion].join(' ')));
+        D.reuniones.forEach(r => add('📅 Reuniones', lineaReunion(r), [r.tipo, r.lugar].join(' ')));
+        D.homenajes.forEach(h => add('🇲🇽 Homenajes', lineaHomenaje(h), [h.semana, h.tutor, h.izamiento, h.arrio].join(' ')));
+        D.temas.forEach(t => add('📖 Temas de clase', `• <b>${escapeHTML(t.grado)} ${escapeHTML(t.grupo)}</b>: ${escapeHTML(t.tema)} (del ${fechaBonita(t.fechaInicio, false)} al ${fechaBonita(t.fechaFin, false)})`, t.tema));
+        D.periodico.forEach(p => add('📰 Periódico mural', `• <b>${escapeHTML(p.mes)}</b>: ${escapeHTML(p.encargado)}${p.tema ? ' — ' + escapeHTML(p.tema) : ''}`, [p.mes, p.encargado, p.tema].join(' ')));
+        const c = D.calendario || {};
+        lineas(c.diasCTE).forEach(l => add('🗓️ Calendario', '• Consejo Técnico: ' + escapeHTML(l), 'consejo tecnico cte ' + l));
+        lineas(c.diasFestivos).forEach(l => add('🗓️ Calendario', '• Festivo: ' + escapeHTML(l), 'festivo ' + l));
+        lineas(c.entregaBoletas).forEach(l => add('🗓️ Calendario', '• Boletas: ' + escapeHTML(l), 'boletas calificaciones ' + l));
+
+        let mejor = 0;
+        fichas.forEach(f => { f.s = palabras.filter(w => coincide(f.b, w)).length; if (f.s > mejor) mejor = f.s; });
+        const minimo = palabras.length <= 2 ? 1 : Math.ceil(palabras.length / 2);
+        if (mejor < minimo) return null;
+        const hallados = fichas.filter(f => f.s === mejor).slice(0, 15);
+        const porSeccion = {};
+        hallados.forEach(f => { (porSeccion[f.seccion] = porSeccion[f.seccion] || []).push(f.html); });
+        return '🔎 <b>Esto encontré:</b><br><br>' + Object.entries(porSeccion).map(([s, items]) => `<b>${s}</b><br>${items.join('<br>')}`).join('<br><br>');
+    }
+
+    function textoAyuda() {
+        return `👋 ¡Hola! Respondo con la información que ya está guardada en la app (sin inteligencia artificial, así que no necesito API key).<br><br>
+<b>Puedes preguntarme, por ejemplo:</b><br>
+• ¿Qué tengo hoy? / ¿Qué tengo mañana? / ¿Qué tengo el jueves?<br>
+• ¿Cuál es mi próxima clase? / ¿Qué clases tengo el viernes?<br>
+• ¿Qué tema llevo con 3 DEF? / Temas vigentes<br>
+• ¿Hay clases el 16 de septiembre?<br>
+• ¿Quién es el tutor del 3A? / ¿Quién es el director?<br>
+• ¿A quién le toca el homenaje esta semana? / Homenaje del 2B<br>
+• ¿Cuándo es el próximo CTE? / ¿Cuándo son las vacaciones?<br>
+• Próximos eventos / Reuniones / Recordatorios pendientes<br>
+• Comisión de acción social / ¿En qué comisión está Carlos?<br>
+• O escribe un nombre o palabra y lo busco en todo.<br><br>
+<b>También puedo guardar cosas:</b><br>
+• <i>Crea una nota: la junta de padres se movió al jueves</i><br>
+• <i>Recuérdame entregar planeación el viernes a las 8</i><br>
+• <i>Agrega evento Festival navideño el 18 de diciembre, encargado Prof. Carlos</i>`;
+    }
+
+    // ---------- Crear notas / recordatorios / eventos desde el chat ----------
+    let pendienteChat = null; // { tipo, datos } cuando falta la fecha
+
+    // Recupera el texto ORIGINAL (con mayúsculas/acentos) de lo que quedó sin tapar
+    function textoRestante(original, nOriginal, nActual) {
+        let out = '';
+        for (let i = 0; i < original.length; i++) out += (nActual[i] === ' ' && nOriginal[i] !== ' ') ? ' ' : original[i];
+        return out;
+    }
+    function limpiarBordes(n) {
+        const conectores = '(?:para|el|la|los|las|a|al|que|de|del|en|y|sobre|con|un|una|,|:|;|-|\\.)';
+        let cambio = true;
+        while (cambio) {
+            cambio = false;
+            let m = new RegExp('^(\\s*)' + conectores + '(?=\\s|$|[,:;.])').exec(n);
+            if (m && m[0].trim()) { n = tapar(n, m[1].length, m[0].length - m[1].length); cambio = true; }
+            m = new RegExp('(?:^|\\s)' + conectores + '\\s*$').exec(n);
+            if (m && m[0].trim()) { n = tapar(n, m.index, m[0].length); cambio = true; }
+        }
+        return n;
+    }
+    function compactar(s) { return s.replace(/\s+/g, ' ').replace(/\s+([,.;:])/g, '$1').trim(); }
+
+    async function guardarDesdeChat(tipo, datos) {
+        if (tipo === 'nota') {
+            await db.collection('notas').add({ titulo: datos.titulo || 'Nota del chat', contenido: datos.contenido, creado: new Date().toISOString() });
+            datosChat = null;
+            return `✅ Nota guardada: <b>${escapeHTML(datos.titulo)}</b><br>${escapeHTML(datos.contenido)}`;
+        }
+        if (tipo === 'recordatorio') {
+            await db.collection('recordatorios').add({
+                titulo: datos.titulo, descripcion: '', fecha: datos.fecha, hora: datos.hora || '',
+                enviado: false, avisoPrevioEnviado: false, activo: true, creado: new Date().toISOString()
+            });
+            datosChat = null;
+            return `✅ Recordatorio programado: <b>${escapeHTML(datos.titulo)}</b><br>📅 ${fechaBonita(datos.fecha)}${datos.hora ? ' ⏰ ' + datos.hora : ' (sin hora: te llega entre 8 y 9 am)'}`;
+        }
         if (tipo === 'evento') {
-            if (accion === 'crear') {
-                await db.collection('eventos').add(datos);
-                return `✅ Evento "${datos.nombre}" creado para el ${datos.fecha}.`;
-            } else if (accion === 'modificar') {
-                if (!datos.id) return "❌ Necesito el ID del evento.";
-                const copia = { ...datos };
-                delete copia.id;
-                await db.collection('eventos').doc(datos.id).update(copia);
-                return `✅ Evento modificado.`;
-            } else if (accion === 'eliminar') {
-                await db.collection('eventos').doc(datos.id).delete();
-                return `✅ Evento eliminado.`;
+            await db.collection('eventos').add({ nombre: datos.nombre, fecha: datos.fecha, tipo: datos.tipo || '', encargado: datos.encargado || '' });
+            datosChat = null;
+            return `✅ Evento creado: <b>${escapeHTML(datos.nombre)}</b><br>📅 ${fechaBonita(datos.fecha)}${datos.tipo ? ' · ' + escapeHTML(datos.tipo) : ''}${datos.encargado ? ' · 👤 ' + escapeHTML(datos.encargado) : ''}`;
+        }
+        return '❌ Acción no reconocida.';
+    }
+
+    async function intentarCrear(original, n0) {
+        const VERBO = '(?:por favor\\s+)?(?:crea|crear|creame|agrega|agregar|agregame|anade|guarda|guardar|guardame|anota|anotar|haz|hacer|hazme|registra|registrar|pon|ponme|programa|programar|programame|genera|nueva|nuevo|da de alta)';
+
+        // --- NOTA ---
+        let m = new RegExp('^' + VERBO + '\\s+(?:una\\s+|la\\s+|esta\\s+)?nota\\b[\\s:,.-]*(?:(?:sobre|de que|de|que|acerca de|con)\\s+)?').exec(n0)
+            || /^(?:nota\s*:|toma nota(?: de)?|apunta|recuerda que|recuerde que)\s*:?\s*(?:que\s+)?/.exec(n0);
+        if (m) {
+            let contenido = original.slice(m[0].length).trim();
+            if (!contenido) return '📝 ¿Qué quieres que anote? Ejemplo: <i>Crea una nota: la junta de padres se movió al jueves</i>';
+            let titulo;
+            const dosPuntos = contenido.indexOf(':');
+            if (dosPuntos > 0 && dosPuntos <= 40 && contenido.slice(dosPuntos + 1).trim()) {
+                titulo = contenido.slice(0, dosPuntos).trim();
+                contenido = contenido.slice(dosPuntos + 1).trim();
+            } else {
+                const pal = contenido.split(/\s+/);
+                titulo = pal.slice(0, 6).join(' ') + (pal.length > 6 ? '…' : '');
+            }
+            return await guardarDesdeChat('nota', { titulo: cap(titulo), contenido: cap(contenido) });
+        }
+
+        // --- RECORDATORIO ---
+        m = new RegExp('^(?:por favor\\s+)?(?:recuerdame|recordarme|avisame|' + VERBO + '\\s+(?:un\\s+|el\\s+|una\\s+)?(?:recordatorio|alarma|aviso))\\b[\\s:,.-]*(?:(?:para|de|que|sobre)\\s+)?').exec(n0);
+        if (m) {
+            let n = tapar(n0, 0, m[0].length);
+            n = n.replace(/\b(en|por|de) la manana\b/g, x => ' '.repeat(x.length));
+            const h = extraerHora(n); n = h.n;
+            const f = extraerFecha(n, 'futuro', cicloInicioAnio(datosChat)); n = f.n;
+            n = limpiarBordes(n);
+            const titulo = cap(compactar(textoRestante(original, n0, n)));
+            if (!titulo) return '🔔 ¿Qué quieres que te recuerde? Ejemplo: <i>Recuérdame entregar planeación el viernes a las 8</i>';
+            if (!f.fecha) {
+                pendienteChat = { tipo: 'recordatorio', datos: { titulo, hora: h.hora } };
+                return `🔔 Va: <b>${escapeHTML(titulo)}</b>. ¿Para qué día? (ej. <i>mañana</i>, <i>el viernes</i>, <i>15 de diciembre</i>)`;
+            }
+            return await guardarDesdeChat('recordatorio', { titulo, fecha: f.fecha, hora: h.hora });
+        }
+
+        // --- EVENTO ---
+        m = new RegExp('^' + VERBO + '\\s+(?:un\\s+|el\\s+)?evento\\b[\\s:,.-]*(?:(?:de|del|llamado|que se llama|sobre)\\s+)?').exec(n0);
+        if (m) {
+            let n = tapar(n0, 0, m[0].length);
+            let encargado = '', tipo = '';
+            let me = /[,;]?\s*\b(?:encargad[oa]s?|responsable)\b\s*(?::|es|sera|seria)?\s*(.+)$/.exec(n);
+            if (me) {
+                encargado = compactar(original.slice(me.index + me[0].length - me[1].length));
+                n = tapar(n, me.index, n.length - me.index);
+            }
+            const mt = /[,;]?\s*\btipo\b\s*(?::|es)?\s*([a-z]+)/.exec(n);
+            if (mt) { tipo = original.substr(mt.index + mt[0].length - mt[1].length, mt[1].length); n = tapar(n, mt.index, mt[0].length); }
+            const h = extraerHora(n); n = h.n;
+            const f = extraerFecha(n, 'futuro', cicloInicioAnio(datosChat)); n = f.n;
+            n = limpiarBordes(n);
+            let nombre = cap(compactar(textoRestante(original, n0, n)));
+            if (h.hora) nombre += ` (${h.hora})`;
+            if (!nombre) return '🎉 ¿Cómo se llama el evento? Ejemplo: <i>Agrega evento Festival navideño el 18 de diciembre, encargado Prof. Carlos</i>';
+            const datos = { nombre, tipo: cap(tipo), encargado };
+            if (!f.fecha) {
+                pendienteChat = { tipo: 'evento', datos };
+                return `🎉 Va: <b>${escapeHTML(nombre)}</b>. ¿En qué fecha es? (ej. <i>18 de diciembre</i>, <i>el viernes</i>)`;
+            }
+            datos.fecha = f.fecha;
+            return await guardarDesdeChat('evento', datos);
+        }
+
+        // --- Modificar / eliminar: se hace desde Administración ---
+        if (/^(?:por favor\s+)?(elimina|eliminar|borra|borrar|quita|quitar|modifica|modificar|cambia|cambiar|edita|editar|mueve|mover)\b/.test(n0) &&
+            /\b(evento|recordatorio|nota|reunion|tema|clase)/.test(n0)) {
+            return '✏️ Para modificar o eliminar registros entra a <b>⚙️ Administración</b> y usa los botones ✏️ / 🗑️ de cada sección. Desde el chat solo puedo <b>crear</b> notas, recordatorios y eventos.';
+        }
+        return null;
+    }
+
+    // ---------- Punto de entrada ----------
+    async function responderPregunta(texto) {
+        const D = await cargarDatosChat();
+        if (!D._ok) return '❌ No pude leer la información de Firebase. Revisa tu conexión a internet.';
+        return await responderConDatos(texto, D);
+    }
+
+    async function responderConDatos(texto, D) {
+        let original = texto.trim();
+        let n0 = norm(original);
+
+        // Respuesta a "¿para qué día?" de un recordatorio/evento a medias
+        if (pendienteChat) {
+            const p = pendienteChat;
+            pendienteChat = null;
+            if (/^(cancela|cancelar|cancelalo|no|olvidalo|nada|dejalo|ya no)\b/.test(n0)) return '👍 Listo, lo cancelé.';
+            const h = extraerHora(n0.replace(/\b(en|por|de) la manana\b/g, x => ' '.repeat(x.length)));
+            const f = extraerFecha(h.n, 'futuro', cicloInicioAnio(D));
+            if (f.fecha) {
+                p.datos.fecha = f.fecha;
+                if (p.tipo === 'recordatorio' && !p.datos.hora && h.hora) p.datos.hora = h.hora;
+                return await guardarDesdeChat(p.tipo, p.datos);
             }
         }
 
-        if (tipo === 'recordatorio' && accion === 'crear') {
-            await db.collection('recordatorios').add({ ...datos, enviado: false, avisoPrevioEnviado: false, creado: new Date().toISOString() });
-            return `✅ Recordatorio "${datos.titulo}" programado para ${datos.fecha}. Recibirás una notificación.`;
+        if (/^[¡!¿\s]*(hola|buenos dias|buenas tardes|buenas noches|buenas|ayuda|help|menu|opciones|que puedes hacer|que sabes hacer|como funcionas?|como te uso|\?+)[\s!.?]*$/.test(n0)) return textoAyuda();
+        if (/^[¡!\s]*(gracias|muchas gracias|ok|okay|vale|perfecto|excelente|genial)[\s!.]*$/.test(n0)) return '😊 ¡Con gusto! ¿Algo más?';
+
+        // Quita un saludo al inicio ("hola, qué tengo hoy")
+        const saludo = /^[¡!¿\s]*(hola|buenos dias|buenas tardes|buenas noches|buenas|oye|disculpa)[\s,!.]*/.exec(n0);
+        if (saludo) { original = original.slice(saludo[0].length); n0 = n0.slice(saludo[0].length); }
+        n0 = n0.replace(/^[¿¡\s]+/, x => ' '.repeat(x.length));
+        original = original.replace(/^[¿¡\s]+/, x => ' '.repeat(x.length));
+        const lead = n0.length - n0.trimStart().length;
+        original = original.slice(lead); n0 = n0.slice(lead);
+
+        const creado = await intentarCrear(original, n0);
+        if (creado) return creado;
+
+        // Contexto de la pregunta: grupo, fecha y palabras clave
+        let n = n0.replace(/\b(en|por|de) la manana\b/g, x => ' '.repeat(x.length));
+        const grupo = detectarGrupo(n);
+        if (grupo) n = tapar(n, grupo.index, grupo.largo);
+        n = extraerHora(n).n;
+        const f = extraerFecha(n, 'ciclo', cicloInicioAnio(D));
+        n = f.n;
+        const palabras = palabrasClave(n);
+        const ctx = { n0, grupo, fecha: f.fecha, palabras, palabrasFiltro: palabras.filter(w => !esDeTema(w)) };
+
+        // ¿De qué tema(s) pregunta?
+        const t = n0;
+        const temas = [];
+        const si = (cond, tema) => { if (cond && !temas.includes(tema)) temas.push(tema); };
+        si(/\b(que (tengo|hay|me toca)|agenda|mi dia|pendientes de|resumen del? dia|que hago)\b/.test(t), 'agenda');
+        si(/\b(hay clases?|se trabaja|hay escuela|se labora|hay que ir|es (dia )?festivo|dia libre|descansamos)\b/.test(t), 'hayClases');
+        si(/\b(clases?|horario|modulos?|me toca dar)\b/.test(t), 'clases');
+        si(/\btemas?\b/.test(t) && !/periodico|mural/.test(t), 'temas');
+        si(/\b(homenajes?|bandera|izamiento|izar|arrio|arriar|honores|ceremonia civica)\b/.test(t), 'homenajes');
+        si(/\b(tutor|tutora|tutores|tutoras|auxiliar|auxiliares|grupos?)\b/.test(t), 'tutores');
+        si(/\b(maestr[oa]s?|profes?|profesor|profesora|profesores|director|directora|subdirector|subdirectora|directivos?|administrativ[oa]s?|personal|prefect[oa]s?|trabajador[ae]s? social(es)?|contacto|telefono|correo|numero de)\b/.test(t), 'personal');
+        si(/\bcomision(es)?\b/.test(t), 'comisiones');
+        si(/\beventos?\b/.test(t), 'eventos');
+        si(/\b(reunion(es)?|juntas?)\b/.test(t), 'reuniones');
+        si(/\b(recordatorios?|pendientes?|alarmas?|avisos?)\b/.test(t), 'recordatorios');
+        si(/\bnotas?\b/.test(t), 'notas');
+        si(/\b(periodico|mural)\b/.test(t), 'periodico');
+        si(/vacacion|inicio de (cursos|clases)|fin de (cursos|clases)|\bciclo\b|(inicia|empieza|comienza|termina|acaba)n? (las )?(clases|cursos)|consejo tecnico|\bcte\b|festivos?|feriado|puente|boletas?|calificaciones|semana santa|invierno|promocion|graduacion|calendario|ciclo escolar|regresamos|regreso a clases/.test(t), 'calendario');
+
+        // Resolver choques entre temas
+        const quitar = (x) => { const i = temas.indexOf(x); if (i >= 0) temas.splice(i, 1); };
+        if (temas.includes('agenda')) ['clases', 'recordatorios', 'eventos', 'reuniones'].forEach(quitar);
+        if (temas.includes('hayClases')) { quitar('clases'); quitar('agenda'); if (ctx.fecha || /festivo/.test(t)) quitar('calendario'); }
+        if (temas.includes('temas')) quitar('clases');
+        if (temas.includes('homenajes')) { quitar('tutores'); quitar('personal'); }
+        if (temas.includes('comisiones')) { quitar('personal'); quitar('tutores'); }
+        if (temas.includes('tutores') && (ctx.grupo || /tutor|auxiliar/.test(t))) quitar('personal');
+        if (temas.includes('calendario') && temas.includes('clases') && !/horario|modulo/.test(t)) quitar('clases');
+        if (temas.includes('recordatorios') && temas.includes('calendario') && /pendiente/.test(t) && !/recordatorio/.test(t)) quitar('recordatorios');
+        if (!temas.length && ctx.grupo && ctx.grupo.letra && !ctx.palabras.length) temas.push('tutores');
+
+        if (!temas.length) {
+            // Si solo dio una fecha ("¿y el viernes?", "15 de diciembre") → agenda de ese día
+            if (ctx.fecha && !ctx.palabras.length) return respAgenda(D, ctx);
+            const encontrado = busquedaGeneral(D, ctx.palabras);
+            if (encontrado) return encontrado;
+            return `🤔 No encontré información sobre «${escapeHTML(original)}».<br><br>Prueba con: <i>¿Qué tengo hoy?</i>, <i>próxima clase</i>, <i>tutor del 3A</i>, <i>homenaje de esta semana</i>, <i>próximo CTE</i>, <i>eventos</i>… o escribe <b>ayuda</b>.`;
         }
 
-        return "❌ Acción no reconocida.";
+        const RESP = {
+            agenda: respAgenda,
+            hayClases: respHayClases,
+            clases: respClases,
+            temas: respTemas,
+            homenajes: respHomenajes,
+            tutores: respTutores,
+            personal: respPersonal,
+            comisiones: respComisiones,
+            eventos: (D, c) => respFechados(D, D.eventos, c, { icono: '🎉', plural: 'eventos', linea: lineaEvento, texto: e => [e.nombre, e.tipo, e.encargado].join(' ') }),
+            reuniones: (D, c) => respFechados(D, D.reuniones, c, { icono: '📅', plural: 'reuniones', femenino: true, linea: lineaReunion, texto: r => [r.tipo, r.lugar].join(' ') }),
+            recordatorios: (D, c) => respFechados(D, D.recordatorios, c, { icono: '🔔', plural: 'recordatorios', linea: lineaRecordatorio, texto: r => [r.titulo, r.descripcion].join(' '), soloPendientes: r => r.activo !== false && !r.enviado }),
+            notas: respNotas,
+            periodico: respPeriodico,
+            calendario: respCalendario
+        };
+        return temas.slice(0, 3).map(x => RESP[x](D, ctx)).join('<br><br><hr style="border:none;border-top:1px solid #c8e6c9;margin:6px 0;"><br>');
     }
+
+    // ---------- Interfaz del chat ----------
+    function agregarMensajeChat(quien, html) {
+        const chatDiv = document.getElementById('chatMessages');
+        const bloque = quien === 'user'
+            ? `<div class="msg user-msg"><div class="bubble user-bubble">${html}</div><div class="avatar">👤</div></div>`
+            : `<div class="msg assistant-msg"><div class="avatar">🧑‍🏫</div><div class="bubble assistant-bubble">${html}</div></div>`;
+        chatDiv.insertAdjacentHTML('beforeend', bloque);
+        chatDiv.scrollTop = chatDiv.scrollHeight;
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+        agregarMensajeChat('assistant', '👋 ¡Hola! Pregúntame por tus clases, temas, grupos, homenajes, calendario, eventos, recordatorios… Toca un botón de abajo o escribe <b>ayuda</b> para ver ejemplos.');
+        document.querySelectorAll('#sugerenciasChat .chip').forEach(ch => {
+            ch.addEventListener('click', () => {
+                document.getElementById('pregunta').value = ch.dataset.q;
+                enviarPregunta();
+            });
+        });
+    });
 
     // ==================== VOZ (micrófono + lectura de respuestas) ====================
     // Reconocimiento de voz: convierte lo que dices a texto (funciona bien en
@@ -2182,73 +2983,20 @@
     }
 
     async function enviarPregunta() {
-        const pregunta = document.getElementById('pregunta').value.trim();
+        const input = document.getElementById('pregunta');
+        const pregunta = input.value.trim();
         if (!pregunta) return;
-        if (!groqApiKey) { alert('Configura la API Key de Groq en Administración > Configuración.'); return; }
-
-        const chatDiv = document.getElementById('chatMessages');
-        chatDiv.innerHTML += `<div class="msg user-msg">
-            <div class="bubble user-bubble">👤 ${pregunta}</div>
-            <div class="avatar">👤</div>
-        </div>`;
-        document.getElementById('pregunta').value = '';
-        chatDiv.innerHTML += `<div class="msg assistant-msg" id="tempAssistant">
-            <div class="avatar">🧑‍🏫</div>
-            <div class="bubble assistant-bubble">Pensando...</div>
-        </div>`;
-        chatDiv.scrollTop = chatDiv.scrollHeight;
-
-        const contexto = await construirContexto();
-        const systemMsg = `Eres un asistente de una secundaria en México. Responde con la información proporcionada.
-
-SI EL USUARIO QUIERE CREAR UNA NOTA (información para recordar), devuelve SOLO JSON:
-{"tipo":"nota","accion":"crear","datos":{"titulo":"Título","contenido":"Información a guardar"}}
-
-SI EL USUARIO QUIERE CREAR/MODIFICAR/ELIMINAR EVENTOS, devuelve SOLO JSON:
-- Crear: {"tipo":"evento","accion":"crear","datos":{"nombre":"...", "fecha":"YYYY-MM-DD", "tipo":"...", "encargado":"..."}}
-- Modificar: {"tipo":"evento","accion":"modificar","datos":{"id":"ID", ...campos a cambiar}}
-- Eliminar: {"tipo":"evento","accion":"eliminar","datos":{"id":"ID"}}
-
-SI EL USUARIO QUIERE CREAR UN RECORDATORIO, devuelve SOLO JSON:
-{"tipo":"recordatorio","accion":"crear","datos":{"titulo":"...", "fecha":"YYYY-MM-DD", "hora":"HH:MM", "descripcion":"..."}}
-
-Si falta información, pídela amablemente. En cualquier otro caso, responde normal en texto.
-
-Contexto:\n${contexto}`;
-
+        agregarMensajeChat('user', '👤 ' + escapeHTML(pregunta));
+        input.value = '';
+        let respuesta;
         try {
-            const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-                method: 'POST',
-                headers: {
-                    'Authorization': `Bearer ${groqApiKey}`,
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({
-                    model: "openai/gpt-oss-20b",
-                    messages: [{ role: "system", content: systemMsg }, { role: "user", content: pregunta }],
-                    temperature: 0.1,
-                    max_tokens: 500
-                })
-            });
-            const data = await resp.json();
-            let respuesta = data.choices[0].message.content.trim();
-
-            if (respuesta.startsWith('{')) {
-                try {
-                    const json = JSON.parse(respuesta);
-                    if (json.accion && json.datos && json.tipo) {
-                        respuesta = await procesarAccionChat(json);
-                    }
-                } catch (e) { /* No es JSON, mostrar normal */ }
-            }
-
-            document.getElementById('tempAssistant').querySelector('.bubble').innerHTML = respuesta;
-            document.getElementById('tempAssistant').removeAttribute('id');
-            leerEnVozAlta(respuesta);
+            respuesta = await responderPregunta(pregunta);
         } catch (e) {
-            document.getElementById('tempAssistant').querySelector('.bubble').innerHTML = '❌ Error de comunicación.';
+            console.error('Error en el chat:', e);
+            respuesta = '❌ Ocurrió un error al buscar la información. Revisa tu conexión e intenta de nuevo.';
         }
-        chatDiv.scrollTop = chatDiv.scrollHeight;
+        agregarMensajeChat('assistant', respuesta);
+        leerEnVozAlta(respuesta);
     }
 
     document.getElementById('pregunta').addEventListener('keypress', e => {
