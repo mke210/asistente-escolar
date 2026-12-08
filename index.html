@@ -2165,7 +2165,7 @@
     const PALABRAS_TEMA = new Set(('clase horario modulo tema grupo tutor tutora auxiliar maestro maestra profe profesor profesora personal ' +
         'comision cargo evento reunion junta recordatorio pendiente nota calendario ciclo escolar vacacion vacaciones ' +
         'homenaje bandera izamiento arrio honores periodico mural agenda grado primero segundo tercero ' +
-        'cte consejo tecnico festivo escuela secundaria contacto telefono correo').split(/\s+/));
+        'cte consejo tecnico festivo escuela secundaria contacto telefono correo companero companera colega docente trabajador empleado').split(/\s+/));
 
     function raiz(w) { return w.length > 4 ? w.replace(/(es|s)$/, '') : w; }
     function variantes(w) { return [w, w.replace(/s$/, ''), w.replace(/es$/, '')]; }
@@ -2650,6 +2650,122 @@
 • <i>Agrega evento Festival navideño el 18 de diciembre, encargado Prof. Carlos</i>`;
     }
 
+    // ---------- Preguntas de "¿cuántos...?" → responde con un NÚMERO ----------
+    // Ej. "¿cuántos compañeros hay en la escuela?" → "Hay 45 compañeros".
+    // Solo da el número (y, cuando ayuda, un desglose de una línea), no la lista.
+    function esPreguntaConteo(n) {
+        return /\b(cuant[oa]s?|numero de|total de|cantidad de)\b/.test(n);
+    }
+
+    function respConteo(D, ctx) {
+        const t = ctx.n0, hoy = hoyISO(), c = D.calendario || {};
+        const num = (n, sing, plur) => `<b>${n}</b> ${n === 1 ? sing : plur}`;
+        const extra = s => s ? `<br><span style="font-size:0.85em;color:#666;">${s}</span>` : '';
+        const anio = cicloInicioAnio(D);
+        const proximaDeLista = (txt) => lineas(txt).map(l => ({ l, r: rangoDeTexto(l, anio) })).find(x => x.r && x.r.fin >= hoy);
+        const faltanPara = (iso, que) => {
+            if (!esISO(iso)) return `No tengo registrada la fecha de ${que}.`;
+            const d = diasEntre(hoy, iso);
+            if (d > 0) return `⏳ Faltan ${num(d, 'día', 'días')} para ${que}.` + extra(cap(fechaBonita(iso, false)));
+            if (d === 0) return `🎉 ¡${cap(que)} es hoy!`;
+            return `Eso ya pasó (${fechaBonita(iso, false)}).`;
+        };
+
+        // ===== ¿Cuántos días faltan...? =====
+        if (/\bdias?\b|\bsemanas?\b/.test(t) || /\bcuanto (tiempo )?falta/.test(t)) {
+            if (/dias? (de )?(clases?|escuela|trabajo)|dias? habiles|dias? laborables/.test(t)) {
+                if (!esISO(c.fin)) return 'No tengo registrada la fecha de fin de cursos en el Calendario.';
+                let n = 0;
+                for (let iso = hoy, i = 0; iso <= c.fin && i < 400; iso = sumarDiasISO(iso, 1), i++) if (estadoDia(D, iso).clases) n++;
+                return `📚 Quedan ${num(n, 'día de clases', 'días de clases')} en el ciclo.` + extra('Contando hoy y sin fines de semana, vacaciones, CTE ni festivos.');
+            }
+            if (/semana santa|pascua|primavera/.test(t)) return faltanPara(c.semanaSantaInicio, 'las vacaciones de Semana Santa');
+            if (/vacacion|invierno|navidad|decembr/.test(t)) {
+                if (/invierno|navidad|decembr/.test(t) || (esISO(c.vacInviernoInicio) && c.vacInviernoInicio >= hoy) || !esISO(c.semanaSantaInicio))
+                    return faltanPara(c.vacInviernoInicio, 'las vacaciones de invierno');
+                return faltanPara(c.semanaSantaInicio, 'las vacaciones de Semana Santa');
+            }
+            if (/\bcte\b|consejo/.test(t)) { const p = proximaDeLista(c.diasCTE); return p ? faltanPara(p.r.inicio, 'el próximo CTE') : 'Ya no hay más CTE en este ciclo.'; }
+            if (/festivo|puente|feriado|asueto/.test(t)) { const p = proximaDeLista(c.diasFestivos); return p ? faltanPara(p.r.inicio, 'el próximo día festivo') : 'Ya no hay más festivos en este ciclo.'; }
+            if (/\b(fin|termin|acab|ultimo dia|cierre)|fin de (cursos|ciclo)/.test(t)) return faltanPara(c.fin, 'el fin de cursos');
+            if (/\b(inicio|inicia|empieza|comienza)\b/.test(t)) return faltanPara(c.inicio, 'el inicio de cursos');
+            if (ctx.fecha) return faltanPara(ctx.fecha, diaRelativo(ctx.fecha));
+            const ev = filtrarPorPalabras(D.eventos.filter(e => String(e.fecha) >= hoy), e => e.nombre, ctx.palabrasFiltro);
+            if (ev) return faltanPara(ev[0].fecha, '«' + escapeHTML(ev[0].nombre) + '»');
+        }
+
+        // ===== ¿Cuántas personas / compañeros / maestros...? =====
+        if (/compan|colega|docente|maestr|profe|personal|trabajador|emplead|persona|gente|director|directiv|administrativ|prefect/.test(t)) {
+            let lista = D.personal, que = 'compañeros', sing = 'compañero';
+            if (/maestr|profe|docente/.test(t) && !/compan|colega|personal|trabajador/.test(t)) { lista = D.personal.filter(p => p.tipo === 'Maestro'); que = 'maestros'; sing = 'maestro'; }
+            else if (/director|directiv/.test(t)) { lista = D.personal.filter(p => /director/i.test(p.tipo || '')); que = 'directivos'; sing = 'directivo'; }
+            else if (/administrativ/.test(t)) { lista = D.personal.filter(p => p.tipo === 'Administrativo'); que = 'administrativos'; sing = 'administrativo'; }
+            else if (/prefect/.test(t)) { lista = D.personal.filter(p => /prefect/.test(norm([p.tipo, p.puesto].join(' ')))); que = 'prefectos'; sing = 'prefecto'; }
+
+            if (!D.personal.length) {
+                // Sin "Personal" capturado: cuenta los nombres distintos que aparecen como tutores/auxiliares
+                const nombres = new Set();
+                D.grupos.forEach(g => (g.tutores || []).forEach(x => x.nombre && nombres.add(norm(x.nombre).trim())));
+                if (nombres.size) return `👥 Hay ${num(nombres.size, 'compañero', 'compañeros')} registrados.` + extra('Contados de Grupos y Tutores, porque la sección Personal está vacía.');
+                return 'No hay personal registrado todavía (Administración › 🧑‍🏫 Personal).';
+            }
+            let desglose = '';
+            if (lista === D.personal) {
+                const porTipo = {};
+                D.personal.forEach(p => { const k = p.tipo || 'Otro'; porTipo[k] = (porTipo[k] || 0) + 1; });
+                const plural = { Maestro: 'maestros', Director: 'directores', Subdirector: 'subdirectores', Administrativo: 'administrativos', Otro: 'otros' };
+                desglose = Object.entries(porTipo).map(([k, v]) => `${v} ${v === 1 ? k.toLowerCase() : (plural[k] || k.toLowerCase())}`).join(', ');
+            }
+            return `👥 Hay ${num(lista.length, sing, que)} en la escuela.` + extra(desglose.includes(',') ? desglose : '');
+        }
+
+        // ===== Otras cosas que se pueden contar =====
+        const porGrado = (lista, gradoDe) => ctx.grupo ? lista.filter(x => soloDigitos(gradoDe(x)).startsWith(ctx.grupo.grado)) : lista;
+        const deGrado = ctx.grupo ? ` de ${ctx.grupo.grado}°` : '';
+        if (/\btutor|auxiliar/.test(t)) {
+            const nombres = new Set();
+            porGrado(D.grupos, g => g.id).forEach(g => (g.tutores || []).forEach(x => x.nombre && nombres.add(norm(x.nombre).trim())));
+            return `👥 Hay ${num(nombres.size, 'tutor/auxiliar', 'tutores y auxiliares')} registrados${deGrado}.`;
+        }
+        if (/\bgrupos?\b/.test(t)) { const n = porGrado(D.grupos, g => g.id).length; return `👥 Hay ${num(n, 'grupo', 'grupos')}${deGrado}.`; }
+        if (/\bcomision/.test(t)) return `📋 Hay ${num(D.comisiones.length, 'comisión', 'comisiones')}.`;
+        if (/\b(clases?|modulos?)\b/.test(t)) {
+            if (ctx.fecha || /\bhoy\b/.test(t)) {
+                const iso = ctx.fecha || hoy;
+                const cl = estadoDia(D, iso).clases ? clasesDelDia(D, iso) : [];
+                const mods = cl.reduce((s, x) => s + (x.modulos || 1), 0);
+                return `📚 ${cap(diaRelativo(iso))} tienes ${num(cl.length, 'clase', 'clases')}` + (mods !== cl.length ? ` (${mods} módulos).` : '.');
+            }
+            const sem = DIAS_NOMBRE.flatMap(d => (D.horario[d] || []).filter(x => x.activo !== false));
+            const mods = sem.reduce((s, x) => s + (x.modulos || 1), 0);
+            return `📚 A la semana tienes ${num(sem.length, 'clase', 'clases')} (${mods} módulos).`;
+        }
+        if (/\btemas?\b/.test(t)) {
+            const vig = porGrado(D.temas.filter(x => x.fechaInicio <= hoy && hoy <= x.fechaFin), x => x.grado);
+            return `📖 Hay ${num(vig.length, 'tema vigente', 'temas vigentes')}${deGrado} hoy.`;
+        }
+        if (/\b(homenajes?|semanas?)\b/.test(t)) return `🇲🇽 El rol tiene ${num(D.homenajes.length, 'semana', 'semanas')} de homenaje.`;
+        if (/\bcte\b|consejo/.test(t)) {
+            const todos = lineas(c.diasCTE), faltan = todos.filter(l => { const r = rangoDeTexto(l, anio); return r && r.fin >= hoy; }).length;
+            return `🧑‍🏫 Hay ${num(todos.length, 'CTE', 'CTE')} en el ciclo; faltan <b>${faltan}</b>.`;
+        }
+        if (/festivo|puente|feriado/.test(t)) return `🎉 Hay ${num(lineas(c.diasFestivos).length, 'día festivo', 'días festivos')} registrados.`;
+        const contarFechados = (lista, sing, plur, icono, pendienteFn) => {
+            const mes = MESES.findIndex(m => new RegExp('\\b' + m + '\\b').test(t));
+            if (ctx.fecha) { const n = lista.filter(x => x.fecha === ctx.fecha).length; return `${icono} ${cap(diaRelativo(ctx.fecha))} hay ${num(n, sing, plur)}.`; }
+            if (mes >= 0) { const n = lista.filter(x => esISO(x.fecha) && deISO(x.fecha).getMonth() === mes).length; return `${icono} En ${MESES[mes]} hay ${num(n, sing, plur)}.`; }
+            let prox = lista.filter(x => String(x.fecha) >= hoy);
+            if (pendienteFn) prox = prox.filter(pendienteFn);
+            return `${icono} Hay ${num(prox.length, sing + (pendienteFn ? ' pendiente' : ' próximo'), plur + (pendienteFn ? ' pendientes' : ' próximos'))}.` + extra(prox.length !== lista.length ? `${lista.length} en total.` : '');
+        };
+        if (/\beventos?\b/.test(t)) return contarFechados(D.eventos, 'evento', 'eventos', '🎉');
+        if (/\b(reunion|juntas?)/.test(t)) return contarFechados(D.reuniones, 'reunión', 'reuniones', '📅').replace('reunión próximo', 'reunión próxima').replace('reuniones próximos', 'reuniones próximas');
+        if (/\brecordatorio|pendiente/.test(t)) return contarFechados(D.recordatorios, 'recordatorio', 'recordatorios', '🔔', r => r.activo !== false && !r.enviado);
+        if (/\bnotas?\b/.test(t)) return `📝 Hay ${num(D.notas.length, 'nota', 'notas')} guardadas.`;
+        if (/alumn|estudiant|chamac|muchach|nino/.test(t)) return 'No tengo registrado el número de alumnos; la app solo guarda grupos, tutores y personal.';
+        return null; // no se reconoció qué contar → se responde normal
+    }
+
     // ---------- Crear notas / recordatorios / eventos desde el chat ----------
     let pendienteChat = null; // { tipo, datos } cuando falta la fecha
 
@@ -2817,6 +2933,12 @@
         const palabras = palabrasClave(n);
         const ctx = { n0, grupo, fecha: f.fecha, palabras, palabrasFiltro: palabras.filter(w => !esDeTema(w)) };
 
+        // "¿Cuántos...?" → solo el número
+        if (esPreguntaConteo(n0)) {
+            const conteo = respConteo(D, ctx);
+            if (conteo) return conteo;
+        }
+
         // ¿De qué tema(s) pregunta?
         const t = n0;
         const temas = [];
@@ -2827,7 +2949,7 @@
         si(/\btemas?\b/.test(t) && !/periodico|mural/.test(t), 'temas');
         si(/\b(homenajes?|bandera|izamiento|izar|arrio|arriar|honores|ceremonia civica)\b/.test(t), 'homenajes');
         si(/\b(tutor|tutora|tutores|tutoras|auxiliar|auxiliares|grupos?)\b/.test(t), 'tutores');
-        si(/\b(maestr[oa]s?|profes?|profesor|profesora|profesores|director|directora|subdirector|subdirectora|directivos?|administrativ[oa]s?|personal|prefect[oa]s?|trabajador[ae]s? social(es)?|contacto|telefono|correo|numero de)\b/.test(t), 'personal');
+        si(/\b(compan[ea]r[oa]s?|colegas?|docentes?|trabajador(es)?|emplead[oa]s?|maestr[oa]s?|profes?|profesor|profesora|profesores|director|directora|subdirector|subdirectora|directivos?|administrativ[oa]s?|personal|prefect[oa]s?|trabajador[ae]s? social(es)?|contacto|telefono|correo|numero de)\b/.test(t), 'personal');
         si(/\bcomision(es)?\b/.test(t), 'comisiones');
         si(/\beventos?\b/.test(t), 'eventos');
         si(/\b(reunion(es)?|juntas?)\b/.test(t), 'reuniones');
